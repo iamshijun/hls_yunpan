@@ -1,0 +1,176 @@
+"""app/services/baiduyun_service.py —— errno 分类、分页、下载链接解析。
+
+全部通过 httpx.MockTransport 拦在网络层，不出网。
+"""
+import unittest
+
+import httpx
+
+from app.services.baiduyun_service import (
+    AUTH_ERRNOS,
+    NOT_FOUND_ERRNOS,
+    BaiduYunService,
+    YunAPIError,
+    YunAuthError,
+    YunNotFoundError,
+    _classify_errno,
+)
+
+FILEMETA_URL = "https://pan.baidu.com/rest/2.0/xpan/multimedia"
+LIST_URL = "https://pan.baidu.com/rest/2.0/xpan/file"
+
+
+class ClassifyErrnoTest(unittest.TestCase):
+    def test_not_found_errnos(self):
+        for errno in NOT_FOUND_ERRNOS:
+            self.assertIsInstance(_classify_errno(errno, "x"), YunNotFoundError)
+
+    def test_auth_errno(self):
+        for errno in AUTH_ERRNOS:
+            self.assertIsInstance(_classify_errno(errno), YunAuthError)
+
+    def test_unknown_errno_is_generic(self):
+        exc = _classify_errno(-7, "限流")
+        self.assertIs(type(exc), YunAPIError)
+        self.assertEqual(exc.errno, -7)
+        self.assertEqual(str(exc), "限流")
+
+    def test_message_defaults_when_absent(self):
+        self.assertIn("errno=-9", str(_classify_errno(-9)))
+
+    def test_not_found_is_subclass_of_api_error(self):
+        self.assertTrue(issubclass(YunNotFoundError, YunAPIError))
+        self.assertTrue(issubclass(YunAuthError, YunAPIError))
+
+
+class BaiduYunServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._closers = []
+
+    async def asyncTearDown(self):
+        for client in self._closers:
+            await client.aclose()
+
+    def _service(self, handler):
+        """构造使用 MockTransport 的服务实例。"""
+        svc = BaiduYunService(access_token="tok")
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        svc.client = client
+        self._closers.append(client)
+        return svc
+
+    async def test_get_json_returns_payload(self):
+        def handler(request):
+            self.assertEqual(request.url.params["method"], "list")
+            self.assertIn("Mozilla", request.headers["user-agent"])
+            return httpx.Response(200, json={"errno": 0, "list": [{"path": "/a"}]})
+
+        data = await self._service(handler)._get_json(LIST_URL, {"method": "list"})
+        self.assertEqual(data["list"], [{"path": "/a"}])
+
+    async def test_get_json_classifies_errno(self):
+        def handler(request):
+            return httpx.Response(200, json={"errno": -9, "errmsg": "文件不存在"})
+
+        with self.assertRaises(YunNotFoundError):
+            await self._service(handler)._get_json(LIST_URL, {})
+
+    async def test_get_json_auth_errno(self):
+        def handler(request):
+            return httpx.Response(200, json={"errno": -6, "errmsg": "身份验证失败"})
+
+        with self.assertRaises(YunAuthError):
+            await self._service(handler)._get_json(LIST_URL, {})
+
+    async def test_get_json_http_error_raises(self):
+        def handler(request):
+            return httpx.Response(500, text="boom")
+
+        with self.assertRaises(httpx.HTTPStatusError):
+            await self._service(handler)._get_json(LIST_URL, {})
+
+    async def test_get_file_list_all_pages_until_short_batch(self):
+        starts = []
+
+        def handler(request):
+            start = int(request.url.params["start"])
+            starts.append(start)
+            if start == 0:
+                return httpx.Response(200, json={"errno": 0, "list": [{"i": i} for i in range(1000)]})
+            return httpx.Response(200, json={"errno": 0, "list": [{"i": 1000}, {"i": 1001}]})
+
+        files = await self._service(handler).get_file_list_all("/apps/x")
+        self.assertEqual(starts, [0, 1000])
+        self.assertEqual(len(files), 1002)
+
+    async def test_get_file_list_all_stops_on_empty_page(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.params["start"])
+            return httpx.Response(200, json={"errno": 0, "list": []})
+
+        self.assertEqual(await self._service(handler).get_file_list_all("/apps/x"), [])
+        self.assertEqual(calls, ["0"])
+
+    async def test_get_file_list_all_single_short_page(self):
+        calls = []
+
+        def handler(request):
+            calls.append(1)
+            return httpx.Response(200, json={"errno": 0, "list": [{"i": 0}]})
+
+        self.assertEqual(len(await self._service(handler).get_file_list_all("/x")), 1)
+        self.assertEqual(len(calls), 1)
+
+    async def test_search_file_returns_list(self):
+        def handler(request):
+            self.assertEqual(request.url.params["method"], "search")
+            return httpx.Response(200, json={"errno": 0, "list": [{"path": "/x/metadata.txt"}]})
+
+        files = await self._service(handler).search_file("metadata.txt", "/x")
+        self.assertEqual(files, [{"path": "/x/metadata.txt"}])
+
+    async def test_download_url_requires_fsid(self):
+        svc = self._service(lambda request: httpx.Response(200, json={"errno": 0}))
+        with self.assertRaises(ValueError):
+            await svc._get_download_url("/x/seg.ts")
+
+    async def test_download_url_from_filemetas(self):
+        def handler(request):
+            self.assertEqual(request.url.params["fsids"], "[42]")
+            self.assertEqual(request.url.params["dlink"], "1")
+            return httpx.Response(
+                200, json={"errno": 0, "list": [{"dlink": "https://d.pcs.baidu.com/f?x=1"}]}
+            )
+
+        url = await self._service(handler)._get_download_url("/x/seg.ts", fsid=42)
+        self.assertEqual(url, "https://d.pcs.baidu.com/f?x=1")
+
+    async def test_download_url_empty_list_is_not_found(self):
+        def handler(request):
+            return httpx.Response(200, json={"errno": 0, "list": []})
+
+        with self.assertRaises(YunNotFoundError):
+            await self._service(handler)._get_download_url("/x/seg.ts", fsid=42)
+
+    async def test_stream_download_yields_content(self):
+        payload = b"segment-bytes"
+
+        def handler(request):
+            if request.url.path.endswith("/multimedia"):
+                return httpx.Response(200, json={"errno": 0, "list": [{"dlink": "https://d.example/f"}]})
+            return httpx.Response(200, content=payload)
+
+        svc = self._service(handler)
+        chunks = [chunk async for chunk in svc.stream_download("/x/seg.ts", fsid=1)]
+        self.assertEqual(b"".join(chunks), payload)
+
+    async def test_close_releases_client(self):
+        svc = self._service(lambda request: httpx.Response(200, json={"errno": 0}))
+        await svc.close()
+        self.assertTrue(svc.client.is_closed)
+
+
+if __name__ == "__main__":
+    unittest.main()

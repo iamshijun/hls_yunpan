@@ -241,6 +241,22 @@ Both cloud and local files are accessed through the same proxy URLs:
 - BaiduYun API has rate limits; the caching layer helps mitigate this
 - `prototype/` is a frozen reference of an earlier 3-variant prototype. Do not route production traffic through it; if you need to re-evaluate the home page, see `prototype/README.md`.
 
+### Tests
+
+```bash
+venv/bin/python -m unittest discover -s tests -t . -v    # 全量
+venv/bin/python -m unittest tests.test_routes_hls -v      # 单个文件
+```
+
+stdlib `unittest` only (no pytest dependency). Conventions:
+
+- `tests/helpers.py` builds the shared doubles: `FakeYunService` (list/search/stream/download, with `list_error` / `search_error` / `stream_error` knobs), `StubCacheService`, `RecordingFsidStore`, `make_client(**state)`, `make_http_client(handler)`.
+- Route tests never run the app's lifespan. `make_client()` calls `create_app(docs_enabled=False)` and the caller injects doubles into `app.state` (`hls_proxy_service` / `metadata_service` / `http_client`); a route whose dependency is missing must return 500. This also means tests never touch BaiduYun, Redis, or `.env`.
+- Cloud-side behaviour is exercised through `httpx.MockTransport` by replacing the service's `.client`, not by patching methods.
+- `RedisFsidStore` is covered with a `FakeRedis` double (the upstash client is only imported lazily), so no Redis server is needed.
+- Use `unittest.IsolatedAsyncioTestCase` for async code and `tempfile.TemporaryDirectory()` for anything touching disk.
+- Business logging is silenced globally in `tests/helpers.py` (`logging.disable`); flip it to `NOTSET` when debugging a single test.
+
 ### Smart Local Mode Usage
 ```bash
 # Simply set your local directory in .env
