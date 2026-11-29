@@ -7,7 +7,7 @@ from app.services.baiduyun_service import YunAuthError
 from app.services.cache_service import CacheService
 from app.services.fsid_store import MemoryFsidStore
 from app.services.hls_proxy_service import HLSProxyError, HLSProxyService
-from app.services.token_policy import DEFAULT_CHOICE, TokenPolicy
+from app.services.token_policy import DEFAULT_CHOICE, TokenPolicy, scope_for
 from tests.helpers import FakeYunService, make_client
 
 PLAYLIST = (
@@ -89,6 +89,65 @@ class HlsRouteTest(unittest.TestCase):
         response = client.get("/hls/m1/playlist.m3u8")
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json(), {"detail": "Error: boom"})
+
+
+class OpenModeRouteTest(unittest.TestCase):
+    """开放模式下的路由行为：不再 401，但缓存仍按 token 隔离。"""
+
+    DEFAULT_TOKEN = "default-token"
+    YUN_SEGMENT = "/apps/x/m1/segment_0001.ts"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.yun = FakeYunService(
+            files=[{"path": self.YUN_SEGMENT, "fs_id": 2}],
+            contents={self.YUN_SEGMENT: SEGMENT},
+            access_token=self.DEFAULT_TOKEN,
+        )
+        self.service = HLSProxyService(
+            yun_service=self.yun,
+            cache_service=CacheService(
+                fsid_store=MemoryFsidStore(), cache_dir=self._tmp.name, enabled=False
+            ),
+            yun_path_prefix="/apps/x",
+            local_path=os.path.join(self._tmp.name, "no-such-dir"),
+            token_policy=TokenPolicy(
+                default_token=self.DEFAULT_TOKEN, allow_any=True
+            ),
+        )
+        self.client = make_client(hls_proxy_service=self.service)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_unlisted_token_is_accepted_and_forwarded(self):
+        response = self.client.get("/hls/m1/segment_0001.ts?access_token=any-token-at-all")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            set(token for _m, token in self.yun.token_log), {"any-token-at-all"}
+        )
+
+    def test_caches_are_still_isolated_between_arbitrary_tokens(self):
+        self.client.get("/hls/m1/segment_0001.ts?access_token=tok-a")
+        lists_after_first = len(self.yun.list_calls)
+        self.client.get("/hls/m1/segment_0001.ts?access_token=tok-b")
+        self.assertEqual(len(self.yun.list_calls), lists_after_first + 1)
+
+    def test_override_sources_are_bounded(self):
+        from app.services.hls_proxy_service import MAX_OVERRIDE_SOURCES
+
+        for i in range(MAX_OVERRIDE_SOURCES + 3):
+            self.client.get(f"/hls/m1/segment_0001.ts?access_token=tok-{i}")
+        self.assertEqual(len(self.service._override_sources), MAX_OVERRIDE_SOURCES)
+        # 最早的已被驱逐，最新的还在
+        self.assertNotIn(scope_for("tok-0"), self.service._override_sources)
+        self.assertIn(
+            scope_for(f"tok-{MAX_OVERRIDE_SOURCES + 2}"), self.service._override_sources
+        )
+
+    def test_default_token_requests_do_not_grow_the_override_cache(self):
+        self.client.get("/hls/m1/segment_0001.ts")
+        self.assertEqual(len(self.service._override_sources), 0)
 
 
 class OverrideTokenRouteTest(unittest.TestCase):

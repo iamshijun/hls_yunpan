@@ -113,6 +113,42 @@ class AuthErrorTest(unittest.TestCase):
         self.assertIn("未配置", err.detail)
 
 
+class OpenModeTest(unittest.TestCase):
+    """ALLOW_ANY_ACCESS_TOKEN：白名单失效，任何非空 token 都接受。
+
+    这是给「不对公网开放的实例」留的逃生门，不是默认行为。
+    """
+
+    def _policy(self, **kwargs):
+        kwargs.setdefault("default_token", DEFAULT_TOKEN)
+        return TokenPolicy(allow_any=True, **kwargs)
+
+    def test_any_token_is_accepted(self):
+        choice = self._policy().resolve("never-listed-anywhere")
+        self.assertTrue(choice.is_override)
+        self.assertEqual(choice.token, "never-listed-anywhere")
+        self.assertEqual(choice.scope, scope_for("never-listed-anywhere"))
+
+    def test_it_does_not_disable_scope_isolation(self):
+        policy = self._policy()
+        self.assertNotEqual(policy.resolve("tok-a").scope, policy.resolve("tok-b").scope)
+
+    def test_empty_still_falls_back_to_default(self):
+        self.assertEqual(self._policy().resolve(""), DEFAULT_CHOICE)
+
+    def test_equal_to_default_still_falls_back(self):
+        self.assertEqual(self._policy().resolve(DEFAULT_TOKEN), DEFAULT_CHOICE)
+
+    def test_whitelist_becomes_irrelevant(self):
+        policy = self._policy(allowed=frozenset({OTHER}))
+        self.assertEqual(policy.resolve("unlisted").token, "unlisted")
+
+    def test_closed_mode_is_still_the_default(self):
+        self.assertFalse(TokenPolicy(default_token=DEFAULT_TOKEN).allow_any)
+        with self.assertRaises(TokenRejected):
+            TokenPolicy(default_token=DEFAULT_TOKEN).resolve("unlisted")
+
+
 class ResolveForRequestTest(unittest.TestCase):
     """本地模式这条规则只有一份，两个服务共用。"""
 

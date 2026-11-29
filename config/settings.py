@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     access_token: Optional[str] = None
     # 允许播放链接自带的覆盖 token（逗号分隔）。为空 = 只接受默认 token。
     allowed_access_tokens: str = ""
+    # 开放模式：接受任意覆盖 token（白名单失效）。仅用于不对公网开放的实例。
+    allow_any_access_token: bool = False
 
     # 缓存配置
     cache_dir: str = "./cache"

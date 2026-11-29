@@ -149,6 +149,7 @@ http://localhost:8000/hls/segment_0001.ts
 |--------|------|--------|
 | `ACCESS_TOKEN` | 百度网盘 access_token（默认 token） | - |
 | `ALLOWED_ACCESS_TOKENS` | 允许播放链接自带的覆盖 token，逗号分隔；为空 = 只接受 `ACCESS_TOKEN` | 空 |
+| `ALLOW_ANY_ACCESS_TOKEN` | 开放模式：接受任意覆盖 token（白名单失效）。⚠️ 仅用于不对公网开放的实例，见下文 | `False` |
 | `DEBUG` | 调试模式（同时控制是否开放 `/docs`） | `True` |
 | `HOST` | 服务监听地址 | `0.0.0.0` |
 | `PORT` | 服务监听端口 | `8000` |
@@ -185,6 +186,16 @@ curl 'http://localhost:8000/hls/ABC-123/playlist.m3u8?access_token=<另一个账
 3. **缓存按 token 隔离**：内容缓存与 fsid 缓存都以 token 指纹为作用域，两个账号不会互相看到对方的结果；默认 token 的作用域为空，缓存布局与改造前完全相同。
 4. **`/metadata` 同步支持**：与 `/hls` 用同一个 token，保证元数据和分片来自同一个账号。`/api/catalog/*` 不支持，它的上游地址与 token 是服务端配置。
 5. **本地模式忽略该参数**：内容来自磁盘，凭证不参与，也不做白名单校验。
+
+### 开放模式：接受任意 token
+
+不想维护白名单时，可以设 `ALLOW_ANY_ACCESS_TOKEN=true` —— 白名单失效，任何非空 token 都被接受（仍按各自的 token 作用域隔离缓存）。
+
+> ⚠️ **风险**：开启后本服务等于**任意百度网盘账号的代理**。任何能访问到这个地址的人，都可以拿自己的 token 经**你的 IP 和带宽**拉他自己的文件；你的网盘 API 配额也会被别人消耗，且日志里只能看到「有人用了某个 token」，无法追溯是谁。
+>
+> 因此**仅建议**在以下情况开启：服务只监听 localhost 或内网、不暴露到公网；或者公网上有独立的鉴权/防火墙把它挡住，且调用方都是可信的。反过来，只要服务地址是公开的，就应当继续用 `ALLOWED_ACCESS_TOKENS`。
+>
+> 开启时启动日志会打一条 `WARNING` 提醒。
 
 > 浏览器播放页：`movie_web/play.html?path=<fan_code>&access_token=<覆盖 token>` 已支持带覆盖 token 播放（前端只把该参数追加到播放入口 URL 上，分片 URL 由本服务注入）。token 不会出现在页面展示与控制台里。库页（`index.html`）不会把 token 传下去，Android 深链 `hlspan://play/<code>` 也不带 token。
 

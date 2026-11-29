@@ -3,7 +3,8 @@ from dataclasses import dataclass
 from fastapi import Response
 from fastapi.responses import StreamingResponse
 import logging
-from typing import Dict, Optional
+from collections import OrderedDict
+from typing import Optional
 
 from .baiduyun_service import BaiduYunService, YunAuthError
 from .cache_service import CacheService
@@ -13,6 +14,11 @@ from ..utils.m3u8_parser import rewrite_m3u8
 from ..utils.paths import is_local_mode
 
 logger = logging.getLogger(__name__)
+
+# 覆盖 token 的内容源缓存上限。白名单模式下条目数本来就有限，但开放模式
+# （ALLOW_ANY_ACCESS_TOKEN）下每个新 token 都会新建一条 —— 不设上限就是一个
+# 可以被任意请求撑大的字典。驱逐的代价只是丢掉目录锁。
+MAX_OVERRIDE_SOURCES = 32
 
 
 class HLSProxyError(Exception):
@@ -58,8 +64,8 @@ class HLSProxyService:
         self.token_policy = token_policy or TokenPolicy()
         self.local_mode = is_local_mode(local_path)
         # 覆盖 token 的内容源按作用域缓存：YunSource 持有目录锁，
-        # 每请求新建会让同目录的并发 list 失去去重。条目数受白名单限制，不需要淘汰。
-        self._override_sources: Dict[str, SegmentSource] = {}
+        # 每请求新建会让同目录的并发 list 失去去重。用 LRU 限制条目数
+        self._override_sources: "OrderedDict[str, SegmentSource]" = OrderedDict()
 
         # 内容源：本地模式权威（缺失即404），否则使用网盘
         if self.local_mode:
@@ -84,15 +90,20 @@ class HLSProxyService:
             return self.source
 
         source = self._override_sources.get(choice.scope)
-        if source is None:
-            source = YunSource(
-                yun_service=self.yun_service.for_token(choice.token),
-                cache_service=self.cache_service,
-                yun_path_prefix=self.yun_path_prefix,
-                cache_segments=self.cache_segments,
-                scope=choice.scope,
-            )
-            self._override_sources[choice.scope] = source
+        if source is not None:
+            self._override_sources.move_to_end(choice.scope)
+            return source
+
+        source = YunSource(
+            yun_service=self.yun_service.for_token(choice.token),
+            cache_service=self.cache_service,
+            yun_path_prefix=self.yun_path_prefix,
+            cache_segments=self.cache_segments,
+            scope=choice.scope,
+        )
+        self._override_sources[choice.scope] = source
+        while len(self._override_sources) > MAX_OVERRIDE_SOURCES:
+            self._override_sources.popitem(last=False)
         return source
 
     async def handle_m3u8_request(

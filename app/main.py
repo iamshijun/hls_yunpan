@@ -68,7 +68,13 @@ def create_app(
         token_policy = TokenPolicy(
             default_token=settings.access_token,
             allowed=settings.allowed_token_set,
+            allow_any=settings.allow_any_access_token,
         )
+        if settings.allow_any_access_token:
+            logger.warning(
+                "ALLOW_ANY_ACCESS_TOKEN 已开启：本服务接受任意 access_token，等于任意网盘账号的代理。"
+                "请只在不对公网开放、且调用方可信的实例上使用。"
+            )
         fsid_store = create_fsid_store(
             ttl=settings.cache_ttl,
             cache_enabled=settings.cache_enabled,

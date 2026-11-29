@@ -51,25 +51,31 @@ class PlaybackAuthError(Exception):
 
 
 class TokenPolicy:
-    """按「默认 token / 白名单」判断一次请求该用哪个凭证。"""
+    """按「默认 token / 白名单 / 开放模式」判断一次请求该用哪个凭证。
+
+    `allow_any=True` 时白名单不再生效：任何非空 token 都接受。这等于把服务变成
+    任意网盘账号的代理，只适用于不对公网开放、且调用方可信的实例。
+    """
 
     def __init__(
         self,
         default_token: Optional[str] = None,
         allowed: FrozenSet[str] = frozenset(),
+        allow_any: bool = False,
     ):
         self.default_token = default_token
         self.allowed = frozenset(t for t in allowed if t)
+        self.allow_any = allow_any
 
     def resolve(self, requested: Optional[str]) -> TokenChoice:
         """把请求参数解析成 TokenChoice。不在白名单时抛 TokenRejected。"""
         token = (requested or "").strip()
         if not token or token == self.default_token:
             return DEFAULT_CHOICE
-        if token not in self.allowed:
-            # 不回显 token 本身：它可能是用户误贴的别人的凭证
-            raise TokenRejected("access_token 不在允许列表内")
-        return TokenChoice(token=token, scope=scope_for(token))
+        if self.allow_any or token in self.allowed:
+            return TokenChoice(token=token, scope=scope_for(token))
+        # 不回显 token 本身：它可能是用户误贴的别人的凭证
+        raise TokenRejected("access_token 不在允许列表内")
 
     def auth_error(self, choice: TokenChoice) -> PlaybackAuthError:
         """上游鉴权失败时，按「谁的凭证」决定状态码与文案。"""
