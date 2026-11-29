@@ -129,7 +129,7 @@ Redis are unaffected.
 ### Access Points
 The web UI is static files under the top-level `movie_web/` (served separately — `hls_yunpan` does not mount a static directory).
 - **Library Home**: `movie_web/index.html`
-- **Play Page**: `movie_web/play.html?path={fan_code}` (details passed via URL params: `title/cover/cast/tags/year/duration/description`, comma or `|` separated)
+- **Play Page**: `movie_web/play.html?path={fan_code}` (the page only reads `?path`; details come from `movie_api`'s `GET /api/movies/{fan_code}` — see `movie_web/CLAUDE.md`)
 - **Health Check**: `http://localhost:8000/health`
 - **HLS Proxy**: `http://localhost:8000/hls/{path:path}`
 
@@ -251,7 +251,7 @@ Both cloud and local files are accessed through the same proxy URLs:
 - The project runs via `python -m app.main` (uvicorn with auto-reload when `DEBUG=true`)
 - Logging is configured based on the `DEBUG` setting
 - The library home (`movie_web/index.html`) and the play page (`movie_web/play.html`) are static files served separately — `hls_yunpan` does not mount a static directory. The play page uses hls.js for modern browsers and falls back to native HLS support for Safari.
-- When navigating from the library to a movie, `movie_web/js/library.js` packs detail fields into the URL (cast/tags comma-joined); the play page reads them and renders immediately — there is no `/metadata/{path}` frontend fallback.
+- When navigating from the library to a movie, `movie_web/js/library.js` links to `play.html?path=<fan_code>`. The play page fetches `GET /api/movies/{fan_code}` from the catalog API and uses the server-built `playback_url`; it does **not** rebuild `/hls/...` paths and does not read detail fields from the URL. There is no `/metadata/{path}` frontend fallback. See `movie_web/CLAUDE.md`.
 - BaiduYun API has rate limits; the caching layer helps mitigate this
 - `prototype/` is a frozen reference of an earlier 3-variant prototype. Do not route production traffic through it; if you need to re-evaluate the home page, see `prototype/README.md`.
 
