@@ -4,8 +4,9 @@ import tempfile
 import unittest
 
 import httpx
-from app.services.baiduyun_service import YunAPIError, YunNotFoundError
+from app.services.baiduyun_service import YunAPIError, YunAuthError, YunNotFoundError
 from app.services.metadata_service import MetadataService
+from app.services.token_policy import TokenPolicy
 from tests.helpers import FakeYunService, make_client
 
 PREFIX = "/apps/asitanokibou/movies"
@@ -83,6 +84,82 @@ class MetadataRouteCloudModeTest(unittest.TestCase):
             yun_service=yun, yun_path_prefix=PREFIX, local_path="/definitely/not/here"
         )
         self.assertEqual(self._client(service).get("/metadata/m1").status_code, 502)
+
+
+class MetadataOverrideTokenTest(unittest.TestCase):
+    """`/metadata` 必须与 `/hls` 同一账号视角。"""
+
+    DEFAULT_TOKEN = "default-token"
+    OTHER = "other-token"
+    META_PATH = f"{PREFIX}/m1/metadata.txt"
+
+    def _client(self, yun=None, policy=None):
+        self.yun = yun or FakeYunService(
+            files=[{"path": self.META_PATH, "fs_id": 1}],
+            contents={self.META_PATH: "title: 云端\ntag: a".encode()},
+            access_token=self.DEFAULT_TOKEN,
+        )
+        service = MetadataService(
+            yun_service=self.yun,
+            yun_path_prefix=PREFIX,
+            local_path="/definitely/not/here",
+            token_policy=policy
+            or TokenPolicy(
+                default_token=self.DEFAULT_TOKEN, allowed=frozenset({self.OTHER})
+            ),
+        )
+        return make_client(metadata_service=service)
+
+    def _tokens_used(self):
+        return [token for _method, token in self.yun.token_log]
+
+    def test_no_param_uses_default_token(self):
+        response = self._client().get("/metadata/m1")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self._tokens_used())
+        self.assertEqual(set(self._tokens_used()), {self.DEFAULT_TOKEN})
+
+    def test_override_token_reaches_search_and_download(self):
+        response = self._client().get(f"/metadata/m1?access_token={self.OTHER}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"title": "云端", "tags": ["a"]})
+        self.assertEqual(set(self._tokens_used()), {self.OTHER})
+        self.assertIn("download", [m for m, _t in self.yun.token_log])
+
+    def test_unknown_token_is_401_without_upstream_calls(self):
+        response = self._client().get("/metadata/m1?access_token=sekrit-not-allowed")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.yun.token_log, [])
+        self.assertNotIn("sekrit-not-allowed", response.text)
+
+    def test_expired_override_token_is_401(self):
+        client = self._client(yun=FakeYunService(search_error=YunAuthError(-6, "身份验证失败")))
+        response = client.get(f"/metadata/m1?access_token={self.OTHER}")
+        self.assertEqual(response.status_code, 401)
+        self.assertIn("请求传入", response.json()["detail"])
+
+    def test_expired_default_token_is_5xx(self):
+        client = self._client(yun=FakeYunService(search_error=YunAuthError(-6, "身份验证失败")))
+        response = client.get("/metadata/m1")
+        self.assertGreaterEqual(response.status_code, 500)
+        self.assertIn("默认", response.json()["detail"])
+
+    def test_local_mode_ignores_token(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "m1"))
+            with open(os.path.join(root, "m1", "metadata.txt"), "w") as fh:
+                fh.write("title: 本地\n")
+            service = MetadataService(
+                yun_service=FakeYunService(),
+                yun_path_prefix=PREFIX,
+                local_path=root,
+                token_policy=TokenPolicy(default_token=self.DEFAULT_TOKEN),
+            )
+            response = make_client(metadata_service=service).get(
+                "/metadata/m1?access_token=anything-at-all"
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["title"], "本地")
 
 
 if __name__ == "__main__":

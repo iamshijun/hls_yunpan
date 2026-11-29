@@ -4,6 +4,7 @@ import logging
 
 from ..services.hls_proxy_service import HLSProxyService
 from ..utils.paths import HLS_URL_PREFIX
+from .token_gate import resolve_choice
 
 logger = logging.getLogger(__name__)
 
@@ -38,15 +39,18 @@ async def hls_proxy(
     # 构建完整路径
     request_path = f"{HLS_URL_PREFIX}/{path}"
 
+    # 凭证：播放链接上的 ?access_token=，缺省用配置里的默认 token
+    choice = resolve_choice(hls_proxy_service, request)
+
     # 判断文件类型
     if path.endswith('.m3u8'):
-        return await hls_proxy_service.handle_m3u8_request(request_path)
+        return await hls_proxy_service.handle_m3u8_request(request_path, choice)
     elif path.endswith('.ts'):
-        return await hls_proxy_service.handle_chunk_request(request_path)
+        return await hls_proxy_service.handle_chunk_request(request_path, choice)
     else:
         # 根据Content-Type判断
         accept_header = request.headers.get('accept', '')
         if 'm3u8' in accept_header or 'mpegurl' in accept_header:
-            return await hls_proxy_service.handle_m3u8_request(request_path)
+            return await hls_proxy_service.handle_m3u8_request(request_path, choice)
         else:
-            return await hls_proxy_service.handle_chunk_request(request_path)
+            return await hls_proxy_service.handle_chunk_request(request_path, choice)

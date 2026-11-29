@@ -4,6 +4,7 @@
 TestClient 在 `with` 之外使用不会触发 lifespan，因此路由测试
 直接往 `app.state` 注入替身服务，不触碰真实网盘 / .env。
 """
+import copy
 import warnings
 
 # starlette 1.6 对 httpx0.27 的 testclient 发出弃用警告，与测试无关，静音
@@ -29,6 +30,9 @@ class FakeYunService:
 
     list_error 作用在 get_file_list_all，search_error 作用在 search_file；
     注意 stream_download 是 async generator，异常在迭代时抛出，与真实实现时序一致。
+
+    `for_token` 返回共享同一份状态（含 token_log）的视图，因此断言可以直接看
+    上游到底拿着哪个 token 发起了调用。
     """
 
     def __init__(
@@ -38,25 +42,36 @@ class FakeYunService:
         list_error=None,
         stream_error=None,
         search_error=None,
+        access_token=None,
     ):
         self.files = files or []
         self.contents = contents or {}  # {yun_path: bytes}
         self.list_error = list_error
         self.stream_error = stream_error
         self.search_error = search_error
+        self.access_token = access_token
         self.list_calls = []
         self.stream_calls = []
         self.download_calls = []
         self.search_calls = []
+        self.token_log = []  # [(方法名, 当时的 access_token)]
+
+    def for_token(self, access_token):
+        """共享请求状态、换一个凭证的视图（对应 BaiduYunService.for_token）。"""
+        view = copy.copy(self)
+        view.access_token = access_token
+        return view
 
     async def get_file_list_all(self, path="/"):
         self.list_calls.append(path)
+        self.token_log.append(("list", self.access_token))
         if self.list_error is not None:
             raise self.list_error
         return self.files
 
     async def stream_download(self, file_path, fsid=None):
         self.stream_calls.append((file_path, fsid))
+        self.token_log.append(("stream", self.access_token))
         if self.stream_error is not None:
             raise self.stream_error
         data = self.contents.get(file_path, b"")
@@ -66,10 +81,12 @@ class FakeYunService:
 
     async def download_file(self, file_path, fsid=None):
         self.download_calls.append(file_path)
+        self.token_log.append(("download", self.access_token))
         return self.contents[file_path]
 
     async def search_file(self, key, dir_path="/"):
         self.search_calls.append((key, dir_path))
+        self.token_log.append(("search", self.access_token))
         if self.search_error is not None:
             raise self.search_error
         return self.files
@@ -84,16 +101,16 @@ class StubCacheService:
         self.set_calls = []
         self.set_fsids_calls = []
 
-    async def get(self, path):
+    async def get(self, path, scope=""):
         return self.content
 
-    async def set(self, path, content):
+    async def set(self, path, content, scope=""):
         self.set_calls.append((path, content))
 
-    async def get_fsid(self, path):
+    async def get_fsid(self, path, scope=""):
         return self.fsid
 
-    async def set_fsids(self, dir_path, fsid_map):
+    async def set_fsids(self, dir_path, fsid_map, scope=""):
         self.set_fsids_calls.append((dir_path, fsid_map))
 
 
@@ -104,13 +121,13 @@ class RecordingFsidStore(FsidStore):
         self.data = {}
         self.closed = False
 
-    async def get(self, file_path):
+    async def get(self, file_path, scope=""):
         return self.data.get(file_path)
 
-    async def set(self, file_path, fsid):
+    async def set(self, file_path, fsid, scope=""):
         self.data[file_path] = fsid
 
-    async def set_many(self, fsid_map):
+    async def set_many(self, fsid_map, scope=""):
         self.data.update(fsid_map)
 
     async def close(self):

@@ -2,6 +2,7 @@
 
 全部通过 httpx.MockTransport 拦在网络层，不出网。
 """
+import logging
 import unittest
 
 import httpx
@@ -41,6 +42,55 @@ class ClassifyErrnoTest(unittest.TestCase):
     def test_not_found_is_subclass_of_api_error(self):
         self.assertTrue(issubclass(YunNotFoundError, YunAPIError))
         self.assertTrue(issubclass(YunAuthError, YunAPIError))
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+class DownloadLoggingTest(unittest.IsolatedAsyncioTestCase):
+    """下载链接（dlink 里常带凭证）不能进日志。"""
+
+    DLINK = "https://d.pcs.baidu.com/file/xyz?fid=1&access_token=DLINKSECRET"
+
+    def setUp(self):
+        logging.disable(logging.NOTSET)
+        self.logger = logging.getLogger("app.services.baiduyun_service")
+        self._old_level = self.logger.level
+        self._old_propagate = self.logger.propagate
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+        self.handler = _ListHandler()
+        self.logger.addHandler(self.handler)
+
+    def tearDown(self):
+        self.logger.removeHandler(self.handler)
+        self.logger.setLevel(self._old_level)
+        self.logger.propagate = self._old_propagate
+        logging.disable(logging.CRITICAL)
+
+    async def test_download_does_not_log_dlink(self):
+        def handler(request):
+            if request.url.path.endswith("/multimedia"):
+                return httpx.Response(200, json={"errno": 0, "list": [{"dlink": self.DLINK}]})
+            return httpx.Response(200, content=b"bytes")
+
+        svc = BaiduYunService(access_token="tok")
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        svc.client = client
+        try:
+            self.assertEqual(await svc.download_file("/x/seg.ts", fsid=1), b"bytes")
+        finally:
+            await client.aclose()
+
+        joined = "\n".join(self.handler.lines)
+        self.assertNotIn("DLINKSECRET", joined)
+        self.assertNotIn("dlink", joined)
 
 
 class BaiduYunServiceTest(unittest.IsolatedAsyncioTestCase):
@@ -168,6 +218,48 @@ class BaiduYunServiceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_releases_client(self):
         svc = self._service(lambda request: httpx.Response(200, json={"errno": 0}))
+        await svc.close()
+        self.assertTrue(svc.client.is_closed)
+
+
+class ForTokenTest(unittest.IsolatedAsyncioTestCase):
+    """覆盖 token 用同一个客户端发请求，只换凭证。"""
+
+    async def asyncSetUp(self):
+        self.seen = []
+
+        def handler(request):
+            self.seen.append(request.url.params["access_token"])
+            return httpx.Response(200, json={"errno": 0, "list": []})
+
+        self.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.svc = BaiduYunService(access_token="default-tok", client=self.client)
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+
+    def test_shares_the_same_http_client(self):
+        view = self.svc.for_token("other-tok")
+        self.assertIs(view.client, self.svc.client)
+        self.assertEqual(view.access_token, "other-tok")
+        self.assertEqual(self.svc.access_token, "default-tok")
+
+    async def test_view_sends_the_other_token(self):
+        await self.svc.for_token("other-tok").get_file_list("/apps/x")
+        self.assertEqual(self.seen, ["other-tok"])
+
+    async def test_view_close_keeps_shared_client_open(self):
+        await self.svc.for_token("other-tok").close()
+        self.assertFalse(self.client.is_closed)
+
+    async def test_owner_close_closes_the_client(self):
+        owner = BaiduYunService(access_token="tok")
+        view = owner.for_token("other")
+        await owner.close()
+        self.assertTrue(view.client.is_closed)
+
+    async def test_default_instance_owns_its_client(self):
+        svc = BaiduYunService(access_token="tok")
         await svc.close()
         self.assertTrue(svc.client.is_closed)
 

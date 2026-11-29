@@ -101,6 +101,65 @@ class DiskFsidStoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await store.get(FILE_A))
 
 
+class ScopeIsolationTest(unittest.IsolatedAsyncioTestCase):
+    """token 作用域：不同作用域对同一路径互不可见；空作用域 = 改造前的键。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cache_dir = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _stores(self):
+        fake = FakeRedis()
+        redis = RedisFsidStore.__new__(RedisFsidStore)
+        redis._redis = fake
+        redis.ttl = 3600
+        redis._l1 = MemoryFsidStore(ttl=3600)
+        return {
+            "memory": MemoryFsidStore(),
+            "disk": DiskFsidStore(self.cache_dir),
+            "redis": redis,
+        }
+
+    async def test_scopes_are_isolated(self):
+        for name, store in self._stores().items():
+            with self.subTest(backend=name):
+                await store.set(FILE_A, 1, scope="s1")
+                self.assertIsNone(await store.get(FILE_A))
+                self.assertIsNone(await store.get(FILE_A, scope="s2"))
+                self.assertEqual(await store.get(FILE_A, scope="s1"), 1)
+
+    async def test_set_many_honours_scope(self):
+        for name, store in self._stores().items():
+            with self.subTest(backend=name):
+                await store.set_many({FILE_A: 2}, scope="s1")
+                self.assertIsNone(await store.get(FILE_A))
+                self.assertEqual(await store.get(FILE_A, scope="s1"), 2)
+
+    async def test_empty_scope_reuses_legacy_disk_file(self):
+        store = DiskFsidStore(self.cache_dir)
+        await store.set(FILE_A, 3, scope="s1")
+        await store.set(FILE_A, 4)
+        legacy = store._dir_cache_path("/apps/movies/m1")
+        self.assertTrue(legacy.exists())
+        self.assertEqual(json.loads(legacy.read_text())[FILE_A]["fsid"], 4)
+        # 两个作用域 = 两份文件
+        self.assertEqual(len(list(Path(self.cache_dir, "fsid_cache").glob("*.json"))), 2)
+
+    async def test_empty_scope_reuses_legacy_redis_key(self):
+        fake = FakeRedis()
+        store = RedisFsidStore.__new__(RedisFsidStore)
+        store._redis = fake
+        store.ttl = 3600
+        store._l1 = MemoryFsidStore(ttl=3600)
+        await store.set(FILE_A, 9)
+        self.assertIn(RedisFsidStore._dir_key("/apps/movies/m1"), fake.hashes)
+        await store.set(FILE_A, 10, scope="s1")
+        self.assertEqual(len(fake.hashes), 2)
+
+
 class CreateFsidStoreTest(unittest.TestCase):
     def test_memory_when_cache_disabled(self):
         store = create_fsid_store(cache_enabled=False, cache_dir="/tmp/x")

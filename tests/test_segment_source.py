@@ -82,13 +82,42 @@ class YunSourceTest(unittest.IsolatedAsyncioTestCase):
             enabled=enabled,
         )
 
-    def _source(self, cache, cache_segments=False):
+    def _source(self, cache, cache_segments=False, scope=""):
         return YunSource(
             yun_service=self.yun,
             cache_service=cache,
             yun_path_prefix=PREFIX,
             cache_segments=cache_segments,
+            scope=scope,
         )
+
+    # ---- token 作用域 ----
+
+    async def test_cached_fsid_of_other_scope_is_a_miss(self):
+        cache = self._cache()
+        await cache.set_fsids(YUN_DIR, {YUN_PATH: 111}, scope="s1")
+        body = await self._source(cache, scope="s2").resolve("/hls/m1/segment_0001.ts")
+        self.assertEqual(await drain(body), b"abcdefgh")
+        # 不能用 s1 的 fsid，必须自己列目录
+        self.assertEqual(self.yun.list_calls, [YUN_DIR])
+        self.assertEqual(self.yun.stream_calls, [(YUN_PATH, 222)])
+
+    async def test_cached_fsid_of_same_scope_is_a_hit(self):
+        cache = self._cache()
+        await cache.set_fsids(YUN_DIR, {YUN_PATH: 111}, scope="s1")
+        body = await self._source(cache, scope="s1").resolve("/hls/m1/segment_0001.ts")
+        self.assertEqual(await drain(body), b"abcdefgh")
+        self.assertEqual(self.yun.list_calls, [])
+        self.assertEqual(self.yun.stream_calls, [(YUN_PATH, 111)])
+
+    async def test_segment_cache_honours_scope(self):
+        cache = self._cache(enabled=True)
+        await cache.set_fsids(YUN_DIR, {YUN_PATH: 111}, scope="s1")
+        self.yun.contents[YUN_PATH] = b"0123456789"
+        body = await self._source(cache, True, scope="s1").resolve("/hls/m1/segment_0001.ts")
+        await drain(body)
+        self.assertEqual(await cache.get(YUN_PATH, scope="s1"), b"0123456789")
+        self.assertIsNone(await cache.get(YUN_PATH))
 
     async def test_path_conversion(self):
         source = self._source(self._cache())

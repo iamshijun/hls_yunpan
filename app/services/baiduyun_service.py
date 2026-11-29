@@ -51,15 +51,24 @@ def _classify_errno(errno: int, message: str = "") -> YunAPIError:
 
 
 class BaiduYunService:
-    """百度网盘服务类"""
+    """百度网盘服务类
 
-    def __init__(self, access_token: Optional[str] = None):
+    token 默认取自构造参数；`for_token()` 返回共享同一个 httpx 客户端、只换凭证的
+    视图，供播放链接自带的覆盖 token 使用（连接池因此始终只有一个）。
+    """
+
+    def __init__(self, access_token: Optional[str] = None, client: Optional[httpx.AsyncClient] = None):
         self.access_token = access_token
-        self.client = httpx.AsyncClient(
+        self.client = client or httpx.AsyncClient(
             timeout=_API_TIMEOUT,
             follow_redirects=True,
         )
+        self._owns_client = client is None
         self.batch_size = 1000  # 单次获取最大数量
+
+    def for_token(self, access_token: Optional[str]) -> "BaiduYunService":
+        """同客户端、换凭证的视图。视图的 close() 不会关掉共享客户端。"""
+        return BaiduYunService(access_token=access_token, client=self.client)
 
     async def _get_json(self, url: str, params: Dict) -> Dict:
         """GET 请求并统一处理 errno；网络/HTTP 错误直接上抛。
@@ -178,7 +187,7 @@ class BaiduYunService:
         try:
             # 首先获取文件的下载链接
             download_url = await self._get_download_url(file_path, fsid)
-            logger.info(f'download_url of {file_path} : {download_url} ')
+            # 注意：dlink 自带凭证，绝不能进日志（见 app/utils/log_redaction.py）
             # 下载文件
             response = await self.client.get(download_url, follow_redirects=True,
                 params={
@@ -276,5 +285,6 @@ class BaiduYunService:
         await self.close()
 
     async def close(self):
-        """关闭客户端"""
-        await self.client.aclose()
+        """关闭客户端（仅当本实例拥有它时）"""
+        if self._owns_client:
+            await self.client.aclose()

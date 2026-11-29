@@ -29,9 +29,9 @@ Media Player → FastAPI Web Service → HLS Proxy Service → SegmentSource (Lo
 2. **Vercel Entry** (`api/index.py`): Minimal serverless entry that just does `from app.main import app`. Vercel's `@vercel/python` runtime hosts this ASGI app directly, so local and Vercel run the exact same application.
 
 3. **HLS Proxy Service** (`app/services/hls_proxy_service.py`): Thin request pipeline that:
-   - Selects a single `SegmentSource` (local vs cloud) and serves each request from it
-   - Handles m3u8 playlist and .ts chunk requests — chunks stream, playlists buffer and get URL-rewritten
-   - Builds HTTP responses; internal failures raise `HLSProxyError`, mapped to JSON 500 by an exception handler
+   - Picks a `SegmentSource` per request: the default-token source (local vs cloud), or a per-token `YunSource` for an override token
+   - Handles m3u8 playlist and .ts chunk requests — chunks stream, playlists buffer and get URL-rewritten (with the override token injected into every URI)
+   - Builds HTTP responses; internal failures raise `HLSProxyError`, credential failures raise `PlaybackAuthError` (`401` for an override token, `5xx` for the default one); both mapped to JSON by exception handlers
    - Wired to routes via `Depends(get_hls_service)`, which reads the service from `app.state`
 
 4. **Segment Source** (`app/services/segment_source.py`): Content-source seam with two adapters:
@@ -84,6 +84,7 @@ pip install -r requirements.txt
 ### Configuration
 Configuration is handled via `.env` file (see `.env.example` for template). `start.sh` sources `.env` before launching. Key settings:
 - `ACCESS_TOKEN`: BaiduYun access token (required)
+- `ALLOWED_ACCESS_TOKENS`: comma-separated access tokens that playback links may pass as `?access_token=`. Empty = only `ACCESS_TOKEN` is accepted, i.e. the override feature is off by default. A token not in this list gets `401` with zero upstream calls.
 - `APP_NAME` / `APP_VERSION`: surfaced by `/` (default: `Yunpan HLS Proxy` / `1.0.0`)
 - `DEBUG`: Debug mode (default: True). Also controls whether `/docs` & `/redoc` are exposed.
 - `HOST`: Server host (default: 0.0.0.0)
@@ -154,7 +155,8 @@ hls_yunpan/
 │   │   ├── catalog.py      # Catalog API proxy (/api/catalog/*)
 │   │   ├── health.py       # Health check endpoint
 │   │   ├── hls.py          # HLS proxy route handlers
-│   │   └── metadata.py     # metadata.txt reader
+│   │   ├── metadata.py     # metadata.txt reader
+│   │   └── token_gate.py   # ?access_token= → TokenChoice, 401 on rejection
 │   ├── services/
 │   │   ├── baiduyun_service.py   # BaiduYun REST API client (read side: list/search/download/stream)
 │   │   ├── baiduyun_upload.py    # BaiduYunUploader (CLI-only upload with retry)
@@ -162,13 +164,17 @@ hls_yunpan/
 │   │   ├── fsid_store.py         # FsidStore abstraction (Memory/Disk/Redis)
 │   │   ├── hls_proxy_service.py  # Thin HLS request pipeline
 │   │   ├── metadata_service.py   # metadata.txt parser
-│   │   └── segment_source.py     # SegmentSource seam (LocalSource / YunSource)
+│   │   ├── scope.py              # token scope → cache key prefix
+│   │   ├── segment_source.py     # SegmentSource seam (LocalSource / YunSource)
+│   │   └── token_policy.py       # override-token whitelist + scope + auth errors
 │   ├── upload.py                 # Standalone CLI to upload files/dirs to BaiduYun
 │   └── utils/
-│       ├── m3u8_parser.py        # M3U8 rewrite (strip EXT-X-KEY)
+│       ├── log_redaction.py      # access_token masking log filter
+│       ├── m3u8_parser.py        # M3U8 rewrite (strip EXT-X-KEY, inject token)
 │       ├── metadata_parser.py    # metadata.txt parser
 │       └── paths.py              # HLS URL prefix / strip / local-mode helpers
 ├── config/settings.py      # Pydantic settings (single source)
+├── GLOSSARY.md             # 领域词汇（默认 token / 覆盖 token / token 作用域）
 ├── ... (the frontend lives in top-level `movie_web/`, not under `web/`)
 ├── prototype/              # Reference prototypes — do NOT use in production
 │   ├── README.md
@@ -216,7 +222,13 @@ Both cloud and local files are accessed through the same proxy URLs:
 
 1. **Async Throughout**: The entire stack uses async/await for I/O operations to maximize performance with concurrent requests
 
-2. **URL Rewriting**: The M3U8 parser (`rewrite_m3u8()`) leaves relative URIs as-is so chunks resolve relative to the m3u8's own URL (prefix-agnostic under nginx sub-paths). It drops `#EXT-X-KEY` (encryption-key) lines by default — pass `keep_key=True` to retain them.
+2. **URL Rewriting**: The M3U8 parser (`rewrite_m3u8()`) leaves relative URIs as-is so chunks resolve relative to the m3u8's own URL (prefix-agnostic under nginx sub-paths). It drops `#EXT-X-KEY` (encryption-key) lines by default — pass `keep_key=True` to retain them. When an override token is used it appends `access_token=…` to every relative URI (segment and variant lines plus the `URI="…"` attribute of `#EXT-X-MAP` / `#EXT-X-MEDIA` / `#EXT-X-I-FRAME-STREAM-INF`); absolute `http(s)://` URIs are never touched. Without an override token the output is byte-identical to before.
+
+2b. **Per-request credentials**: `?access_token=` on `/hls` and `/metadata` selects the Yun credentials for that one request (`app/services/token_policy.py`). Rules: empty → default token; equal to the default token → treated as absent; anything else must be in `ALLOWED_ACCESS_TOKENS` (whitelist, not open proxy) or `401`. Every cache key carries a 作用域 (scope) prefix (`app/services/scope.py`): the default token's scope is the empty string, so the existing on-disk / Redis layout stays valid, while an override token uses a 12-char sha256 prefix. Local mode ignores the parameter entirely (single rule in `resolve_for_request`, no whitelist check). Playlists served under an override token get `Cache-Control: private, no-store`.
+
+2d. **Streaming and credentials**: a chunk whose fsid is already cached starts streaming before any upstream call that could fail with errno -6, so an expired token can only abort the connection (headers are gone) — cold-cache requests still answer `401` because the directory listing fails first.
+
+2c. **Credential hygiene**: `app/utils/log_redaction.py` installs a `logging.Filter` on `httpx` / `httpcore` / `uvicorn.*` (and the root handlers) that rewrites `access_token=<value>` to `access_token=***` in place, keeping `record.args` intact so uvicorn's access formatter still works; download dlinks are never logged. `BaiduYunService.for_token()` returns a view that shares the single `httpx.AsyncClient` (its `close()` is a no-op).
 
 3. **Streaming**: Large files are streamed to prevent timeouts and reduce memory usage
 

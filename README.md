@@ -147,7 +147,8 @@ http://localhost:8000/hls/segment_0001.ts
 
 | 配置项 | 说明 | 默认值 |
 |--------|------|--------|
-| `ACCESS_TOKEN` | 百度网盘 access_token | - |
+| `ACCESS_TOKEN` | 百度网盘 access_token（默认 token） | - |
+| `ALLOWED_ACCESS_TOKENS` | 允许播放链接自带的覆盖 token，逗号分隔；为空 = 只接受 `ACCESS_TOKEN` | 空 |
 | `DEBUG` | 调试模式（同时控制是否开放 `/docs`） | `True` |
 | `HOST` | 服务监听地址 | `0.0.0.0` |
 | `PORT` | 服务监听端口 | `8000` |
@@ -164,6 +165,28 @@ http://localhost:8000/hls/segment_0001.ts
 > 一旦配置了 Redis，fsid 将存入 Redis（不受 `CACHE_ENABLED` 影响）。
 
 > **本地模式**：当 `LOCAL_PATH` 目录存在时自动启用，所有文件只从本地读取，缺失返回 404，不会回落到网盘（完全离线）。想回落到网盘就删除/改掉 `LOCAL_PATH`。
+
+## 用另一个网盘账号播放（覆盖 token）
+
+播放链接可以带 `?access_token=`，指定时**只用它**去取内容，不指定时才用配置里的 `ACCESS_TOKEN`：
+
+```bash
+# 用默认 token
+curl http://localhost:8000/hls/ABC-123/playlist.m3u8
+
+# 用该链接自带的 token
+curl 'http://localhost:8000/hls/ABC-123/playlist.m3u8?access_token=<另一个账号的token>'
+```
+
+要点：
+
+1. **默认关闭**：token 必须在 `ALLOWED_ACCESS_TOKENS` 白名单里，否则 `401`，且不会发起任何网盘请求。不设白名单时本服务只是「任意网盘账号的开放代理」，所以不接受野生 token。
+2. **会写进 playlist**：`/hls` 返回的 m3u8 里每条 URI（分片、变体、`#EXT-X-MAP`、`#EXT-X-MEDIA`）都会追加同一个 token —— 否则相对地址会丢掉 query，第二个分片就取不到。该响应头因此改为 `private, no-store`。
+3. **缓存按 token 隔离**：内容缓存与 fsid 缓存都以 token 指纹为作用域，两个账号不会互相看到对方的结果；默认 token 的作用域为空，缓存布局与改造前完全相同。
+4. **`/metadata` 同步支持**：与 `/hls` 用同一个 token，保证元数据和分片来自同一个账号。`/api/catalog/*` 不支持，它的上游地址与 token 是服务端配置。
+5. **本地模式忽略该参数**：内容来自磁盘，凭证不参与，也不做白名单校验。
+
+> 已知限制：`movie_web` 播放页仍直接用目录 API 返回的 `playback_url`（不带 token），所以**浏览器播放页暂时播不了需要覆盖 token 的片子**，带 token 的链接需由外部构造（Android 深链 / 第三方播放器 / 手工 URL）。
 
 ## 上传文件到网盘
 

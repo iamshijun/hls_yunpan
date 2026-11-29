@@ -9,6 +9,7 @@ import hashlib
 import time
 
 from .fsid_store import FsidStore
+from .scope import scoped_key
 
 logger = logging.getLogger(__name__)
 
@@ -51,46 +52,47 @@ class CacheService:
         """释放资源（关闭 fsid 存储的底层连接）"""
         await self.fsid_store.close()
 
-    def _get_cache_key(self, path: str) -> str:
-        """生成缓存键"""
-        return hashlib.md5(path.encode()).hexdigest()
+    def _get_cache_key(self, path: str, scope: str = "") -> str:
+        """生成缓存键（按 token 作用域隔离）"""
+        return hashlib.md5(scoped_key(scope, path).encode()).hexdigest()
 
-    def _get_cache_path(self, path: str) -> Path:
+    def _get_cache_path(self, path: str, scope: str = "") -> Path:
         """获取缓存文件路径"""
-        cache_key = self._get_cache_key(path)
+        cache_key = self._get_cache_key(path, scope)
         return self.cache_dir / cache_key[:2] / cache_key
 
-    def _get_meta_path(self, path: str) -> Path:
+    def _get_meta_path(self, path: str, scope: str = "") -> Path:
         """获取元数据文件路径"""
-        return self._get_cache_path(path).with_suffix(".meta")
+        return self._get_cache_path(path, scope).with_suffix(".meta")
 
     # ---- fsid 缓存：全部委托给 fsid_store ----
 
-    async def get_fsid(self, file_path: str) -> Optional[int]:
+    async def get_fsid(self, file_path: str, scope: str = "") -> Optional[int]:
         """获取文件的fsid，不存在返回None"""
-        fsid = await self.fsid_store.get(file_path)
+        fsid = await self.fsid_store.get(file_path, scope=scope)
         if fsid is not None:
             logger.info(f"fsid缓存命中: {file_path} -> {fsid}")
         return fsid
 
-    async def set_fsids(self, dir_path: str, fsid_map: Dict[str, int]) -> None:
+    async def set_fsids(self, dir_path: str, fsid_map: Dict[str, int], scope: str = "") -> None:
         """批量设置fsid映射 {file_path: fsid}"""
-        await self.fsid_store.set_many(fsid_map)
+        await self.fsid_store.set_many(fsid_map, scope=scope)
         logger.info(f"批量fsid缓存已写入 [{dir_path}]: {len(fsid_map)} 条记录")
 
-    async def is_valid(self, path: str) -> bool:
+    async def is_valid(self, path: str, scope: str = "") -> bool:
         """
         检查缓存是否有效
 
         Args:
             path: 原始路径
+            scope: token 作用域（空串 = 默认 token）
 
         Returns:
             是否有效
         """
         if not self.enabled:
             return False
-        meta_path = self._get_meta_path(path)
+        meta_path = self._get_meta_path(path, scope)
         if not meta_path.exists():
             return False
 
@@ -105,20 +107,21 @@ class CacheService:
             logger.error(f"检查缓存有效性失败: {e}")
             return False
 
-    async def get(self, path: str) -> Optional[bytes]:
+    async def get(self, path: str, scope: str = "") -> Optional[bytes]:
         """
         获取缓存内容
 
         Args:
             path: 原始路径
+            scope: token 作用域（空串 = 默认 token）
 
         Returns:
             缓存内容或None
         """
-        if not await self.is_valid(path):
+        if not await self.is_valid(path, scope):
             return None
 
-        cache_path = self._get_cache_path(path)
+        cache_path = self._get_cache_path(path, scope)
         if not cache_path.exists():
             return None
 
@@ -131,25 +134,26 @@ class CacheService:
             logger.error(f"读取缓存失败: {e}")
             return None
 
-    async def set(self, path: str, content: bytes) -> None:
+    async def set(self, path: str, content: bytes, scope: str = "") -> None:
         """
         设置缓存
 
         Args:
             path: 原始路径
             content: 缓存内容
+            scope: token 作用域（空串 = 默认 token）
         """
         if not self.enabled:
             return
-        cache_path = self._get_cache_path(path)
-        meta_path = self._get_meta_path(path)
+        cache_path = self._get_cache_path(path, scope)
+        meta_path = self._get_meta_path(path, scope)
 
         # 创建目录
         cache_path.parent.mkdir(parents=True, exist_ok=True)
 
         try:
             # 获取锁
-            lock_key = self._get_cache_key(path)
+            lock_key = self._get_cache_key(path, scope)
             if lock_key not in self.locks:
                 self.locks[lock_key] = asyncio.Lock()
 

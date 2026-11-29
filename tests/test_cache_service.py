@@ -1,4 +1,5 @@
 """app/services/cache_service.py —— 内容缓存 + fsid 委托。"""
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -68,6 +69,29 @@ class CacheServiceEnabledTest(unittest.IsolatedAsyncioTestCase):
         await svc.set_fsids("/apps/movies/m1", {YUN_PATH: 99})
         self.assertEqual(await svc.get_fsid(YUN_PATH), 99)
         self.assertEqual(await self.store.get(YUN_PATH), 99)
+
+    # ---- token 作用域 ----
+
+    async def test_empty_scope_keeps_legacy_cache_path(self):
+        svc = self._service()
+        self.assertEqual(svc._get_cache_path(YUN_PATH, ""), svc._get_cache_path(YUN_PATH))
+        self.assertEqual(
+            svc._get_cache_path(YUN_PATH, "").name,
+            hashlib.md5(YUN_PATH.encode()).hexdigest(),
+        )
+
+    async def test_scope_isolates_content(self):
+        svc = self._service()
+        await svc.set(YUN_PATH, b"one", scope="s1")
+        self.assertIsNone(await svc.get(YUN_PATH))
+        self.assertIsNone(await svc.get(YUN_PATH, scope="s2"))
+        self.assertEqual(await svc.get(YUN_PATH, scope="s1"), b"one")
+
+    async def test_scope_isolates_fsid(self):
+        svc = self._service()
+        await svc.set_fsids("/apps/movies/m1", {YUN_PATH: 1}, scope="s1")
+        self.assertIsNone(await svc.get_fsid(YUN_PATH))
+        self.assertEqual(await svc.get_fsid(YUN_PATH, scope="s1"), 1)
 
 
 class CacheServiceDisabledTest(unittest.IsolatedAsyncioTestCase):
