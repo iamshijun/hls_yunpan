@@ -175,6 +175,7 @@ hls_yunpan/
 │       └── paths.py              # HLS URL prefix / strip / local-mode helpers
 ├── config/settings.py      # Pydantic settings (single source)
 ├── GLOSSARY.md             # 领域词汇（默认 token / 覆盖 token / token 作用域）
+├── docs/adr/               # 架构决策记录（0001: 覆盖 token）
 ├── ... (the frontend lives in top-level `movie_web/`, not under `web/`)
 ├── prototype/              # Reference prototypes — do NOT use in production
 │   ├── README.md
@@ -296,3 +297,5 @@ Five canonical triage roles; label strings equal the role names. See `docs/agent
 ### Domain docs
 
 Single-context: one `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+- ADR `0001-per-request-access-token.md`：播放链接的 `?access_token=` 为何是 query 载体、为何必须注入 m3u8、为何白名单默认关闭、缓存作用域为何以空串代表默认 token
