@@ -186,7 +186,7 @@ curl 'http://localhost:8000/hls/ABC-123/playlist.m3u8?access_token=<另一个账
 4. **`/metadata` 同步支持**：与 `/hls` 用同一个 token，保证元数据和分片来自同一个账号。`/api/catalog/*` 不支持，它的上游地址与 token 是服务端配置。
 5. **本地模式忽略该参数**：内容来自磁盘，凭证不参与，也不做白名单校验。
 
-> 已知限制：`movie_web` 播放页仍直接用目录 API 返回的 `playback_url`（不带 token），所以**浏览器播放页暂时播不了需要覆盖 token 的片子**，带 token 的链接需由外部构造（Android 深链 / 第三方播放器 / 手工 URL）。
+> 浏览器播放页：`movie_web/play.html?path=<fan_code>&access_token=<覆盖 token>` 已支持带覆盖 token 播放（前端只把该参数追加到播放入口 URL 上，分片 URL 由本服务注入）。token 不会出现在页面展示与控制台里。库页（`index.html`）不会把 token 传下去，Android 深链 `hlspan://play/<code>` 也不带 token。
 
 ## 上传文件到网盘
 

@@ -34,5 +34,5 @@
 
 - 覆盖 token 会出现在 m3u8 响应体、分片 URL 与访问日志（已打码）。彻底避免需要 header/cookie 载体，与第 1 条冲突。
 - 分片请求若 fsid 已在缓存、上游在流式下载时才判鉴权失败，响应头已发出，只能中断连接 —— 无法改状态码。冷缓存请求因为要先列目录，仍能给 `401`。
-- 浏览器播放页仍用目录 API 返回的 `playback_url`（不含 token），因此**暂不支持**覆盖 token；带 token 的链接需由外部构造。补齐需要改 `movie_api` 与 `movie_web`，不在本次范围。
+- 浏览器播放页已支持覆盖 token：`movie_web/play.html?path=<fan_code>&access_token=…`。前端只把该参数追加到播放入口那一条 URL 上（分片 URL 由本服务注入），且不把它写进页面文本、地址栏之外的持久状态或控制台。库页不透传 token，Android 深链 `hlspan://play/<code>` 也不带 token。
 - 每个覆盖 token 起一套缓存；上限由白名单大小约束，因此不做淘汰。
