@@ -254,3 +254,17 @@ cp segment_* ./my_videos/video1/
 # Start the service - local mode is automatically detected!
 ./start.sh
 ```
+
+## Agent skills
+
+### Issue tracker
+
+Work items live as markdown under `.scratch/<feature-slug>/` in this repo. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage roles; label strings equal the role names. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
