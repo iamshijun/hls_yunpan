@@ -21,24 +21,30 @@ from typing import Optional, Dict
 
 import aiofiles
 
+from .scope import scoped_key
+
 logger = logging.getLogger(__name__)
 
 
 class FsidStore(ABC):
-    """fsid 存储后端接口"""
+    """fsid 存储后端接口
+
+    所有方法都接受 `scope`（token 作用域）：同一个 file_path 在不同作用域下
+    是两条独立记录，空作用域（默认 token）保持改造前的存储布局。
+    """
 
     @abstractmethod
-    async def get(self, file_path: str) -> Optional[int]:
+    async def get(self, file_path: str, scope: str = "") -> Optional[int]:
         """获取文件 fsid，不存在或过期返回 None"""
         ...
 
     @abstractmethod
-    async def set(self, file_path: str, fsid: int) -> None:
+    async def set(self, file_path: str, fsid: int, scope: str = "") -> None:
         """写入单个文件的 fsid"""
         ...
 
     @abstractmethod
-    async def set_many(self, fsid_map: Dict[str, int]) -> None:
+    async def set_many(self, fsid_map: Dict[str, int], scope: str = "") -> None:
         """批量写入 {file_path: fsid}"""
         ...
 
@@ -54,7 +60,8 @@ class MemoryFsidStore(FsidStore):
         self.ttl = ttl
         self._data: Dict[str, Dict] = {}  # {file_path: {"fsid":.., "timestamp":..}}
 
-    async def get(self, file_path: str) -> Optional[int]:
+    async def get(self, file_path: str, scope: str = "") -> Optional[int]:
+        file_path = scoped_key(scope, file_path)
         info = self._data.get(file_path)
         if not info:
             return None
@@ -64,13 +71,13 @@ class MemoryFsidStore(FsidStore):
         self._data.pop(file_path, None)
         return None
 
-    async def set(self, file_path: str, fsid: int) -> None:
-        self._data[file_path] = {"fsid": fsid, "timestamp": time.time()}
+    async def set(self, file_path: str, fsid: int, scope: str = "") -> None:
+        self._data[scoped_key(scope, file_path)] = {"fsid": fsid, "timestamp": time.time()}
 
-    async def set_many(self, fsid_map: Dict[str, int]) -> None:
+    async def set_many(self, fsid_map: Dict[str, int], scope: str = "") -> None:
         now = time.time()
         for fp, fsid in fsid_map.items():
-            self._data[fp] = {"fsid": fsid, "timestamp": now}
+            self._data[scoped_key(scope, fp)] = {"fsid": fsid, "timestamp": now}
 
 
 class DiskFsidStore(FsidStore):
@@ -113,7 +120,8 @@ class DiskFsidStore(FsidStore):
         except Exception as e:
             logger.error(f"保存fsid缓存失败 [{dir_path}]: {e}")
 
-    async def get(self, file_path: str) -> Optional[int]:
+    async def get(self, file_path: str, scope: str = "") -> Optional[int]:
+        file_path = scoped_key(scope, file_path)
         dir_path = os.path.dirname(file_path) or "/"
         data = await self._load_dir(dir_path)
         info = data.get(file_path)
@@ -124,19 +132,21 @@ class DiskFsidStore(FsidStore):
         del data[file_path]
         return None
 
-    async def set(self, file_path: str, fsid: int) -> None:
+    async def set(self, file_path: str, fsid: int, scope: str = "") -> None:
+        file_path = scoped_key(scope, file_path)
         dir_path = os.path.dirname(file_path) or "/"
         data = await self._load_dir(dir_path)
         data[file_path] = {"fsid": fsid, "timestamp": time.time()}
         await self._save_dir(dir_path)
 
-    async def set_many(self, fsid_map: Dict[str, int]) -> None:
+    async def set_many(self, fsid_map: Dict[str, int], scope: str = "") -> None:
         now = time.time()
         touched = set()
         for fp, fsid in fsid_map.items():
-            dir_path = os.path.dirname(fp) or "/"
+            file_path = scoped_key(scope, fp)
+            dir_path = os.path.dirname(file_path) or "/"
             data = await self._load_dir(dir_path)
-            data[fp] = {"fsid": fsid, "timestamp": now}
+            data[file_path] = {"fsid": fsid, "timestamp": now}
             touched.add(dir_path)
         for dir_path in touched:
             await self._save_dir(dir_path)
@@ -162,15 +172,16 @@ class RedisFsidStore(FsidStore):
     def _dir_key(dir_path: str) -> str:
         return "fsid:" + hashlib.md5(dir_path.encode()).hexdigest()
 
-    async def get(self, file_path: str) -> Optional[int]:
+    async def get(self, file_path: str, scope: str = "") -> Optional[int]:
         # L1 命中
-        cached = await self._l1.get(file_path)
+        cached = await self._l1.get(file_path, scope=scope)
         if cached is not None:
             return cached
 
-        dir_key = self._dir_key(os.path.dirname(file_path) or "/")
+        scoped = scoped_key(scope, file_path)
+        dir_key = self._dir_key(os.path.dirname(scoped) or "/")
         try:
-            raw = await self._redis.hget(dir_key, file_path)
+            raw = await self._redis.hget(dir_key, scoped)
         except Exception as e:
             logger.error(f"Redis 读取 fsid 失败 [{file_path}]: {e}")
             return None
@@ -180,24 +191,25 @@ class RedisFsidStore(FsidStore):
             fsid = int(raw)
         except (ValueError, TypeError):
             return None
-        await self._l1.set(file_path, fsid)
+        await self._l1.set(file_path, fsid, scope=scope)
         return fsid
 
-    async def set(self, file_path: str, fsid: int) -> None:
-        dir_path = os.path.dirname(file_path) or "/"
-        dir_key = self._dir_key(dir_path)
+    async def set(self, file_path: str, fsid: int, scope: str = "") -> None:
+        scoped = scoped_key(scope, file_path)
+        dir_key = self._dir_key(os.path.dirname(scoped) or "/")
         try:
-            await self._redis.hset(dir_key, field=file_path, value=fsid)
+            await self._redis.hset(dir_key, field=scoped, value=fsid)
             await self._redis.expire(dir_key, self.ttl)
         except Exception as e:
             logger.error(f"Redis 写入 fsid 失败 [{file_path}]: {e}")
-        await self._l1.set(file_path, fsid)
+        await self._l1.set(file_path, fsid, scope=scope)
 
-    async def set_many(self, fsid_map: Dict[str, int]) -> None:
+    async def set_many(self, fsid_map: Dict[str, int], scope: str = "") -> None:
         # 按目录分组，一个目录一次 HSET
         by_dir: Dict[str, Dict[str, int]] = {}
         for fp, fsid in fsid_map.items():
-            by_dir.setdefault(os.path.dirname(fp) or "/", {})[fp] = fsid
+            scoped = scoped_key(scope, fp)
+            by_dir.setdefault(os.path.dirname(scoped) or "/", {})[scoped] = fsid
 
         for dir_path, mapping in by_dir.items():
             dir_key = self._dir_key(dir_path)
@@ -208,7 +220,7 @@ class RedisFsidStore(FsidStore):
             except Exception as e:
                 logger.error(f"Redis 批量写入 fsid 失败 [{dir_path}]: {e}")
 
-        await self._l1.set_many(fsid_map)
+        await self._l1.set_many(fsid_map, scope=scope)
 
     async def close(self) -> None:
         close = getattr(self._redis, "close", None)

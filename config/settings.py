@@ -14,6 +14,10 @@ class Settings(BaseSettings):
 
     # 百度网盘配置
     access_token: Optional[str] = None
+    # 允许播放链接自带的覆盖 token（逗号分隔）。为空 = 只接受默认 token。
+    allowed_access_tokens: str = ""
+    # 开放模式：接受任意覆盖 token（白名单失效）。仅用于不对公网开放的实例。
+    allow_any_access_token: bool = False
 
     # 缓存配置
     cache_dir: str = "./cache"
@@ -54,5 +58,12 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
+
+    @property
+    def allowed_token_set(self) -> frozenset:
+        """ALLOWED_ACCESS_TOKENS 切分后的白名单（空项丢弃）。"""
+        return frozenset(
+            t.strip() for t in self.allowed_access_tokens.split(",") if t.strip()
+        )
 
 settings = Settings()

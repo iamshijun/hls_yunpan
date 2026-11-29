@@ -75,7 +75,7 @@ class LocalSource(SegmentSource):
 
 
 class YunSource(SegmentSource):
-    """百度网盘内容源"""
+    """百度网盘内容源（按 token 作用域隔离缓存）"""
 
     def __init__(
         self,
@@ -83,11 +83,13 @@ class YunSource(SegmentSource):
         cache_service: CacheService,
         yun_path_prefix: str = "/apps/asitanokibou/movies",
         cache_segments: bool = False,
+        scope: str = "",
     ):
         self.yun_service = yun_service
         self.cache_service = cache_service
         self.yun_path_prefix = yun_path_prefix
         self.cache_segments = cache_segments
+        self.scope = scope
         self.dir_locks: Dict[str, asyncio.Lock] = {}
 
     async def resolve(self, request_path: str) -> Optional[BytesBody]:
@@ -95,7 +97,7 @@ class YunSource(SegmentSource):
         dir_path = os.path.dirname(yun_path) or "/"
 
         # 内容缓存
-        content = await self.cache_service.get(yun_path)
+        content = await self.cache_service.get(yun_path, scope=self.scope)
         if content is not None:
             return self._bytes_body(content)
 
@@ -138,7 +140,7 @@ class YunSource(SegmentSource):
                     if file_path and fsid:
                         fsid_map[file_path] = fsid
 
-                await self.cache_service.set_fsids(dir_path, fsid_map)
+                await self.cache_service.set_fsids(dir_path, fsid_map, scope=self.scope)
                 logger.info(f"目录 [{dir_path}] 加载完成，共 {len(fsid_map)} 个文件")
             except Exception as e:
                 logger.error(f"加载目录 [{dir_path}] 失败: {e}")
@@ -151,11 +153,11 @@ class YunSource(SegmentSource):
         其他 API 错误（认证/限流等）向上抛，由代理层映射 500。
         """
         try:
-            fsid = await self.cache_service.get_fsid(yun_path)
+            fsid = await self.cache_service.get_fsid(yun_path, scope=self.scope)
             if fsid is None:
                 logger.warning(f"文件fsid未缓存，尝试加载目录: {dir_path}")
                 await self._load_directory_fsids(dir_path)
-                fsid = await self.cache_service.get_fsid(yun_path)
+                fsid = await self.cache_service.get_fsid(yun_path, scope=self.scope)
             return fsid
         except YunNotFoundError:
             return None
@@ -172,7 +174,7 @@ class YunSource(SegmentSource):
                 chunks.append(chunk)
                 yield chunk
             full = b"".join(chunks)
-            await self.cache_service.set(yun_path, full)
+            await self.cache_service.set(yun_path, full, scope=self.scope)
         else:
             logger.debug(f"分片缓存已禁用，直接流式透传: {yun_path}")
             async for chunk in self.yun_service.stream_download(yun_path, fsid=fsid):

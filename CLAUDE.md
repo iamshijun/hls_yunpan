@@ -29,9 +29,9 @@ Media Player → FastAPI Web Service → HLS Proxy Service → SegmentSource (Lo
 2. **Vercel Entry** (`api/index.py`): Minimal serverless entry that just does `from app.main import app`. Vercel's `@vercel/python` runtime hosts this ASGI app directly, so local and Vercel run the exact same application.
 
 3. **HLS Proxy Service** (`app/services/hls_proxy_service.py`): Thin request pipeline that:
-   - Selects a single `SegmentSource` (local vs cloud) and serves each request from it
-   - Handles m3u8 playlist and .ts chunk requests — chunks stream, playlists buffer and get URL-rewritten
-   - Builds HTTP responses; internal failures raise `HLSProxyError`, mapped to JSON 500 by an exception handler
+   - Picks a `SegmentSource` per request: the default-token source (local vs cloud), or a per-token `YunSource` for an override token
+   - Handles m3u8 playlist and .ts chunk requests — chunks stream, playlists buffer and get URL-rewritten (with the override token injected into every URI)
+   - Builds HTTP responses; internal failures raise `HLSProxyError`, credential failures raise `PlaybackAuthError` (`401` for an override token, `5xx` for the default one); both mapped to JSON by exception handlers
    - Wired to routes via `Depends(get_hls_service)`, which reads the service from `app.state`
 
 4. **Segment Source** (`app/services/segment_source.py`): Content-source seam with two adapters:
@@ -84,6 +84,8 @@ pip install -r requirements.txt
 ### Configuration
 Configuration is handled via `.env` file (see `.env.example` for template). `start.sh` sources `.env` before launching. Key settings:
 - `ACCESS_TOKEN`: BaiduYun access token (required)
+- `ALLOWED_ACCESS_TOKENS`: comma-separated access tokens that playback links may pass as `?access_token=`. Empty = only `ACCESS_TOKEN` is accepted, i.e. the override feature is off by default. A token not in this list gets `401` with zero upstream calls.
+- `ALLOW_ANY_ACCESS_TOKEN`: open mode — accept **any** non-empty token, whitelist ignored. This turns the service into a proxy for any BaiduYun account, so it is only meant for instances not exposed to the public internet (localhost / LAN / behind your own auth). A `WARNING` is logged at startup when it is on. Cache scoping still applies, and the per-token source cache is LRU-bounded (`MAX_OVERRIDE_SOURCES`).
 - `APP_NAME` / `APP_VERSION`: surfaced by `/` (default: `Yunpan HLS Proxy` / `1.0.0`)
 - `DEBUG`: Debug mode (default: True). Also controls whether `/docs` & `/redoc` are exposed.
 - `HOST`: Server host (default: 0.0.0.0)
@@ -154,7 +156,8 @@ hls_yunpan/
 │   │   ├── catalog.py      # Catalog API proxy (/api/catalog/*)
 │   │   ├── health.py       # Health check endpoint
 │   │   ├── hls.py          # HLS proxy route handlers
-│   │   └── metadata.py     # metadata.txt reader
+│   │   ├── metadata.py     # metadata.txt reader
+│   │   └── token_gate.py   # ?access_token= → TokenChoice, 401 on rejection
 │   ├── services/
 │   │   ├── baiduyun_service.py   # BaiduYun REST API client (read side: list/search/download/stream)
 │   │   ├── baiduyun_upload.py    # BaiduYunUploader (CLI-only upload with retry)
@@ -162,13 +165,18 @@ hls_yunpan/
 │   │   ├── fsid_store.py         # FsidStore abstraction (Memory/Disk/Redis)
 │   │   ├── hls_proxy_service.py  # Thin HLS request pipeline
 │   │   ├── metadata_service.py   # metadata.txt parser
-│   │   └── segment_source.py     # SegmentSource seam (LocalSource / YunSource)
+│   │   ├── scope.py              # token scope → cache key prefix
+│   │   ├── segment_source.py     # SegmentSource seam (LocalSource / YunSource)
+│   │   └── token_policy.py       # override-token whitelist + scope + auth errors
 │   ├── upload.py                 # Standalone CLI to upload files/dirs to BaiduYun
 │   └── utils/
-│       ├── m3u8_parser.py        # M3U8 rewrite (strip EXT-X-KEY)
+│       ├── log_redaction.py      # access_token masking log filter
+│       ├── m3u8_parser.py        # M3U8 rewrite (strip EXT-X-KEY, inject token)
 │       ├── metadata_parser.py    # metadata.txt parser
 │       └── paths.py              # HLS URL prefix / strip / local-mode helpers
 ├── config/settings.py      # Pydantic settings (single source)
+├── GLOSSARY.md             # 领域词汇（默认 token / 覆盖 token / token 作用域）
+├── docs/adr/               # 架构决策记录（0001: 覆盖 token）
 ├── ... (the frontend lives in top-level `movie_web/`, not under `web/`)
 ├── prototype/              # Reference prototypes — do NOT use in production
 │   ├── README.md
@@ -216,7 +224,13 @@ Both cloud and local files are accessed through the same proxy URLs:
 
 1. **Async Throughout**: The entire stack uses async/await for I/O operations to maximize performance with concurrent requests
 
-2. **URL Rewriting**: The M3U8 parser (`rewrite_m3u8()`) leaves relative URIs as-is so chunks resolve relative to the m3u8's own URL (prefix-agnostic under nginx sub-paths). It drops `#EXT-X-KEY` (encryption-key) lines by default — pass `keep_key=True` to retain them.
+2. **URL Rewriting**: The M3U8 parser (`rewrite_m3u8()`) leaves relative URIs as-is so chunks resolve relative to the m3u8's own URL (prefix-agnostic under nginx sub-paths). It drops `#EXT-X-KEY` (encryption-key) lines by default — pass `keep_key=True` to retain them. When an override token is used it appends `access_token=…` to every relative URI (segment and variant lines plus the `URI="…"` attribute of `#EXT-X-MAP` / `#EXT-X-MEDIA` / `#EXT-X-I-FRAME-STREAM-INF`); absolute `http(s)://` URIs are never touched. Without an override token the output is byte-identical to before.
+
+2b. **Per-request credentials**: `?access_token=` on `/hls` and `/metadata` selects the Yun credentials for that one request (`app/services/token_policy.py`). Rules: empty → default token; equal to the default token → treated as absent; anything else must be in `ALLOWED_ACCESS_TOKENS` — or, when `ALLOW_ANY_ACCESS_TOKEN=true`, accepted regardless (open mode, public-internet hosts must keep it off) — otherwise `401`. Every cache key carries a 作用域 (scope) prefix (`app/services/scope.py`): the default token's scope is the empty string, so the existing on-disk / Redis layout stays valid, while an override token uses a 12-char sha256 prefix. Local mode ignores the parameter entirely (single rule in `resolve_for_request`, no whitelist check). Playlists served under an override token get `Cache-Control: private, no-store`.
+
+2d. **Streaming and credentials**: a chunk whose fsid is already cached starts streaming before any upstream call that could fail with errno -6, so an expired token can only abort the connection (headers are gone) — cold-cache requests still answer `401` because the directory listing fails first.
+
+2c. **Credential hygiene**: `app/utils/log_redaction.py` installs a `logging.Filter` on `httpx` / `httpcore` / `uvicorn.*` (and the root handlers) that rewrites `access_token=<value>` to `access_token=***` in place, keeping `record.args` intact so uvicorn's access formatter still works; download dlinks are never logged. `BaiduYunService.for_token()` returns a view that shares the single `httpx.AsyncClient` (its `close()` is a no-op).
 
 3. **Streaming**: Large files are streamed to prevent timeouts and reduce memory usage
 
@@ -241,6 +255,22 @@ Both cloud and local files are accessed through the same proxy URLs:
 - BaiduYun API has rate limits; the caching layer helps mitigate this
 - `prototype/` is a frozen reference of an earlier 3-variant prototype. Do not route production traffic through it; if you need to re-evaluate the home page, see `prototype/README.md`.
 
+### Tests
+
+```bash
+venv/bin/python -m unittest discover -s tests -t . -v    # 全量
+venv/bin/python -m unittest tests.test_routes_hls -v      # 单个文件
+```
+
+stdlib `unittest` only (no pytest dependency). Conventions:
+
+- `tests/helpers.py` builds the shared doubles: `FakeYunService` (list/search/stream/download, with `list_error` / `search_error` / `stream_error` knobs), `StubCacheService`, `RecordingFsidStore`, `make_client(**state)`, `make_http_client(handler)`.
+- Route tests never run the app's lifespan. `make_client()` calls `create_app(docs_enabled=False)` and the caller injects doubles into `app.state` (`hls_proxy_service` / `metadata_service` / `http_client`); a route whose dependency is missing must return 500. This also means tests never touch BaiduYun, Redis, or `.env`.
+- Cloud-side behaviour is exercised through `httpx.MockTransport` by replacing the service's `.client`, not by patching methods.
+- `RedisFsidStore` is covered with a `FakeRedis` double (the upstash client is only imported lazily), so no Redis server is needed.
+- Use `unittest.IsolatedAsyncioTestCase` for async code and `tempfile.TemporaryDirectory()` for anything touching disk.
+- Business logging is silenced globally in `tests/helpers.py` (`logging.disable`); flip it to `NOTSET` when debugging a single test.
+
 ### Smart Local Mode Usage
 ```bash
 # Simply set your local directory in .env
@@ -254,3 +284,19 @@ cp segment_* ./my_videos/video1/
 # Start the service - local mode is automatically detected!
 ./start.sh
 ```
+
+## Agent skills
+
+### Issue tracker
+
+Work items live as markdown under `.scratch/<feature-slug>/` in this repo. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage roles; label strings equal the role names. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+- ADR `0001-per-request-access-token.md`：播放链接的 `?access_token=` 为何是 query 载体、为何必须注入 m3u8、为何白名单默认关闭、缓存作用域为何以空串代表默认 token

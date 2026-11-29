@@ -13,7 +13,9 @@ from app.services.cache_service import CacheService
 from app.services.hls_proxy_service import HLSProxyService, HLSProxyError
 from app.services.fsid_store import create_fsid_store
 from app.services.metadata_service import MetadataService
+from app.services.token_policy import PlaybackAuthError, TokenPolicy
 from app.routes import admin, catalog, health, hls, metadata
+from app.utils.log_redaction import install as install_log_redaction
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +56,25 @@ def create_app(
     # 显式控制 httpx / httpcore 的日志级别，避免污染日志内容
     _configure_httpx_log(settings.httpx_log)
 
+    # 凭证脱敏：httpx 会把含 access_token 的完整 URL 写进日志
+    install_log_redaction()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         """应用生命周期管理"""
         logger.info("正在初始化服务...")
         yun_svc = BaiduYunService(access_token=settings.access_token)
+        # 覆盖 token 的准入规则（默认 token + 白名单），两个服务共用一份
+        token_policy = TokenPolicy(
+            default_token=settings.access_token,
+            allowed=settings.allowed_token_set,
+            allow_any=settings.allow_any_access_token,
+        )
+        if settings.allow_any_access_token:
+            logger.warning(
+                "ALLOW_ANY_ACCESS_TOKEN 已开启：本服务接受任意 access_token，等于任意网盘账号的代理。"
+                "请只在不对公网开放、且调用方可信的实例上使用。"
+            )
         fsid_store = create_fsid_store(
             ttl=settings.cache_ttl,
             cache_enabled=settings.cache_enabled,
@@ -77,12 +93,14 @@ def create_app(
             cache_service=cache_svc,
             yun_path_prefix=settings.yun_path_prefix,
             cache_segments=settings.cache_segments,
-            local_path=settings.local_path
+            local_path=settings.local_path,
+            token_policy=token_policy,
         )
         metadata_svc = MetadataService(
             yun_service=yun_svc,
             yun_path_prefix=settings.yun_path_prefix,
             local_path=settings.local_path,
+            token_policy=token_policy,
         )
         # 共享 httpx 客户端（给目录 API 代理等用），超时走 settings.catalog_timeout
         http_client = httpx.AsyncClient(timeout=settings.catalog_timeout, follow_redirects=True)
@@ -109,6 +127,11 @@ def create_app(
     @app.exception_handler(HLSProxyError)
     async def hls_proxy_error_handler(request: Request, exc: HLSProxyError):
         return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+    # 凭证失效 → 401（覆盖 token）/ 5xx（默认 token）
+    @app.exception_handler(PlaybackAuthError)
+    async def playback_auth_error_handler(request: Request, exc: PlaybackAuthError):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
     # CORS
     app.add_middleware(
