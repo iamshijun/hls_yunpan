@@ -43,6 +43,11 @@ class FakeYunService:
         stream_error=None,
         search_error=None,
         access_token=None,
+        files_by_token=None,
+        contents_by_token=None,
+        list_error_by_token=None,
+        stream_error_by_token=None,
+        search_error_by_token=None,
     ):
         self.files = files or []
         self.contents = contents or {}  # {yun_path: bytes}
@@ -50,11 +55,23 @@ class FakeYunService:
         self.stream_error = stream_error
         self.search_error = search_error
         self.access_token = access_token
+        # 按 token 区分行为（token 池探测用）：记了就只看本 token 的，没记就用全局
+        self.files_by_token = files_by_token
+        self.contents_by_token = contents_by_token
+        self.list_error_by_token = list_error_by_token
+        self.stream_error_by_token = stream_error_by_token
+        self.search_error_by_token = search_error_by_token
         self.list_calls = []
         self.stream_calls = []
         self.download_calls = []
         self.search_calls = []
         self.token_log = []  # [(方法名, 当时的 access_token)]
+
+    def _pick(self, mapping, default):
+        """按当前 token 取值；未配置映射时用全局默认。"""
+        if mapping is None:
+            return default
+        return mapping.get(self.access_token)
 
     def for_token(self, access_token):
         """共享请求状态、换一个凭证的视图（对应 BaiduYunService.for_token）。"""
@@ -65,16 +82,19 @@ class FakeYunService:
     async def get_file_list_all(self, path="/"):
         self.list_calls.append(path)
         self.token_log.append(("list", self.access_token))
-        if self.list_error is not None:
-            raise self.list_error
-        return self.files
+        error = self._pick(self.list_error_by_token, self.list_error)
+        if error is not None:
+            raise error
+        return self._pick(self.files_by_token, self.files) or []
 
     async def stream_download(self, file_path, fsid=None):
         self.stream_calls.append((file_path, fsid))
         self.token_log.append(("stream", self.access_token))
-        if self.stream_error is not None:
-            raise self.stream_error
-        data = self.contents.get(file_path, b"")
+        error = self._pick(self.stream_error_by_token, self.stream_error)
+        if error is not None:
+            raise error
+        contents = self._pick(self.contents_by_token, self.contents) or {}
+        data = contents.get(file_path, b"")
         # 切成小片，验证流式拼接而不是整块透传
         for i in range(0, len(data), 4):
             yield data[i:i + 4]
@@ -82,14 +102,16 @@ class FakeYunService:
     async def download_file(self, file_path, fsid=None):
         self.download_calls.append(file_path)
         self.token_log.append(("download", self.access_token))
-        return self.contents[file_path]
+        contents = self._pick(self.contents_by_token, self.contents) or {}
+        return contents[file_path]
 
     async def search_file(self, key, dir_path="/"):
         self.search_calls.append((key, dir_path))
         self.token_log.append(("search", self.access_token))
-        if self.search_error is not None:
-            raise self.search_error
-        return self.files
+        error = self._pick(self.search_error_by_token, self.search_error)
+        if error is not None:
+            raise error
+        return self._pick(self.files_by_token, self.files) or []
 
 
 class StubCacheService:

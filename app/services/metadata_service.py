@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 
 from .baiduyun_service import BaiduYunService, YunAuthError, YunNotFoundError
 from .token_policy import DEFAULT_CHOICE, TokenChoice, TokenPolicy, resolve_for_request
+from .token_pool import ProbeFailed, TokenPool, align_default_token, probe
 from ..utils.metadata_parser import parse_metadata
 from ..utils.paths import is_local_mode
 
@@ -30,12 +31,15 @@ class MetadataService:
         yun_path_prefix: str,
         local_path: str,
         token_policy: Optional[TokenPolicy] = None,
+        token_pool: Optional[TokenPool] = None,
     ):
-        self.yun = yun_service
+        self.token_policy = token_policy or TokenPolicy()
+        self.token_pool = token_pool or TokenPool()
+        # 与 HLSProxyService 一致：池里第一个 token 就是默认账号
+        self.yun = align_default_token(yun_service, self.token_pool)
         self.yun_prefix = yun_path_prefix.rstrip("/")
         self.local_mode = is_local_mode(local_path)
         self.local_path = local_path
-        self.token_policy = token_policy or TokenPolicy()
 
     def resolve_token(self, requested: Optional[str]) -> TokenChoice:
         """解析 access_token；本地模式下忽略且不校验（内容来自磁盘）。"""
@@ -63,6 +67,34 @@ class MetadataService:
         if self.local_mode:
             return self._read_local(rel)
 
+        if not choice.pinned and len(self.token_pool) > 1:
+            return await self._probe(clean_path)
+
+        try:
+            return await self._fetch(clean_path, choice)
+        except YunAuthError as e:
+            raise self.token_policy.auth_error(choice) from e
+
+    async def _probe(self, clean_path: str) -> Optional[Dict[str, Any]]:
+        """按池顺序探测：第一个找到的账号胜出（元数据无需注入，不记胜出者）。"""
+        if not self.token_pool.choices():
+            # 全部在冷却期：与 /hls 一致，退回默认账号试一次而不是凭空 404
+            try:
+                return await self._fetch(clean_path, DEFAULT_CHOICE)
+            except YunAuthError as e:
+                raise self.token_policy.auth_error(DEFAULT_CHOICE) from e
+
+        outcome = await probe(
+            self.token_pool, lambda choice: self._fetch(clean_path, choice)
+        )
+        if outcome.found:
+            return outcome.result
+        return None
+
+    async def _fetch(
+        self, clean_path: str, choice: TokenChoice
+    ) -> Optional[Dict[str, Any]]:
+        """用单个账号读取并解析。文件不存在 → None；凭证失效等错误上抛。"""
         yun = self._yun_for(choice)
 
         # 云模式：搜索 + 精确匹配文件名（避免搜到别的目录下的同名文件）
@@ -72,9 +104,7 @@ class MetadataService:
         except YunNotFoundError as e:
             logger.info(f"metadata 目录不存在 [{yun_dir}]: {e}")
             return None
-        except YunAuthError as e:
-            raise self.token_policy.auth_error(choice) from e
-        # 其他错误（限流/网络等）向上抛，由路由映射 502/500，而不是误报 404
+        # 其他错误（认证/限流/网络等）向上抛，由调用方决定跳过还是映射 502/500
 
         match = next(
             (f for f in files if os.path.basename(f.get("path", "")) == METADATA_FILENAME),
@@ -90,8 +120,6 @@ class MetadataService:
         except YunNotFoundError as e:
             logger.info(f"metadata 文件不存在 [{path}]: {e}")
             return None
-        except YunAuthError as e:
-            raise self.token_policy.auth_error(choice) from e
 
         try:
             return parse_metadata(content.decode("utf-8", errors="replace"))

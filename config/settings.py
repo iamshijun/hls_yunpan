@@ -1,6 +1,14 @@
 from pydantic_settings import BaseSettings
 from pydantic import Field, AliasChoices
-from typing import Optional
+from typing import List, Optional
+
+
+def _split_tokens(raw: Optional[str]) -> List[str]:
+    """逗号分隔 → 去重保序的列表（丢掉空项与两端空白）。"""
+    if not raw:
+        return []
+    return [t for t in dict.fromkeys(p.strip() for p in raw.split(",")) if t]
+
 
 class Settings(BaseSettings):
     """应用配置"""
@@ -14,6 +22,9 @@ class Settings(BaseSettings):
 
     # 百度网盘配置
     access_token: Optional[str] = None
+    # 有序 token 池（逗号分隔）：第一个是默认 token，顺序即探测顺序。
+    # 与 ACCESS_TOKEN 同时设置时以本项为准。
+    access_tokens: str = ""
     # 允许播放链接自带的覆盖 token（逗号分隔）。为空 = 只接受默认 token。
     allowed_access_tokens: str = ""
     # 开放模式：接受任意覆盖 token（白名单失效）。仅用于不对公网开放的实例。
@@ -58,6 +69,12 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
+
+    @property
+    def token_pool(self) -> List[str]:
+        """有序 token 池：去重保序、丢弃空项；ACCESS_TOKENS 无效时回退到 ACCESS_TOKEN。"""
+        tokens = _split_tokens(self.access_tokens)
+        return tokens or _split_tokens(self.access_token)
 
     @property
     def allowed_token_set(self) -> frozenset:

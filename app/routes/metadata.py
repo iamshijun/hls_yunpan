@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..services.metadata_service import MetadataService
 from ..services.baiduyun_service import YunAPIError
+from ..services.token_pool import ProbeFailed
 from .token_gate import resolve_choice
 
 logger = logging.getLogger(__name__)
@@ -34,10 +35,11 @@ async def get_metadata(
     choice = resolve_choice(metadata_service, request)
     try:
         data = await metadata_service.get_metadata(path, choice)
-    except (YunAPIError, httpx.HTTPError) as e:
-        # 上游 API 失败不是「没有 metadata」——返回 502，避免前端误以为文件不存在
+    except (YunAPIError, httpx.HTTPError, ProbeFailed) as e:
+        # 上游 API 失败不是「没有 metadata」——返回 502，避免前端误以为文件不存在。
+        # 异常文本可能带含 token 的 URL，只进日志（已脱敏），不进响应体。
         logger.warning(f"metadata 上游错误 [{path}]: {e}")
-        raise HTTPException(status_code=502, detail=f"网盘服务不可用: {e}")
+        raise HTTPException(status_code=502, detail="网盘服务不可用")
     if data is None:
         raise HTTPException(status_code=404, detail="metadata not found")
     return data

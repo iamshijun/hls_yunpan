@@ -15,7 +15,9 @@
 import asyncio
 import logging
 import os
+import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from typing import AsyncIterator, Dict, Optional
 
 import aiofiles
@@ -28,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 # 一个可流式读取的内容体：async iterator，逐块产出字节。
 BytesBody = AsyncIterator[bytes]
+
+# 「试过的目录」最多记多少条（防止被大量不同目录撑大）
+MAX_TRACKED_DIRS = 128
 
 
 class SegmentSource(ABC):
@@ -84,13 +89,19 @@ class YunSource(SegmentSource):
         yun_path_prefix: str = "/apps/asitanokibou/movies",
         cache_segments: bool = False,
         scope: str = "",
+        dir_attempt_window: float = 60.0,
     ):
         self.yun_service = yun_service
         self.cache_service = cache_service
         self.yun_path_prefix = yun_path_prefix
         self.cache_segments = cache_segments
         self.scope = scope
+        self.dir_attempt_window = dir_attempt_window
         self.dir_locks: Dict[str, asyncio.Lock] = {}
+        # 本作用域「试过的目录」：目录 -> 时刻。窗口内不再重复列目录 ——
+        # 否则 get_fsid 的 miss（从没缓存 vs 确实没有）分不清，探测 N 个账号时
+        # 每次请求都要把未命中的账号重列一遍。
+        self._dir_attempts: "OrderedDict[str, float]" = OrderedDict()
 
     async def resolve(self, request_path: str) -> Optional[BytesBody]:
         yun_path = self._convert_to_yun_path(request_path)
@@ -147,20 +158,44 @@ class YunSource(SegmentSource):
                 raise
 
     async def _resolve_fsid(self, yun_path: str, dir_path: str) -> Optional[int]:
-        """解析文件的 fsid；未命中时加载目录 fsid 后重试。
+        """解析文件的 fsid；未命中时在「本作用域没试过这个目录」的前提下加载一次。
 
-        目录/文件确定不存在（YunNotFoundError）→ 返回 None（调用方映射 404）。
-        其他 API 错误（认证/限流等）向上抛，由代理层映射 500。
+        目录/文件确定不存在（YunNotFoundError）→ 返回 None（调用方映射 404），
+        并且同样记账 —— 否则不存在的目录会被每次请求重复列举。
+        其他 API 错误（认证/限流等）向上抛：它们可能恢复，不记账。
         """
-        try:
-            fsid = await self.cache_service.get_fsid(yun_path, scope=self.scope)
-            if fsid is None:
-                logger.warning(f"文件fsid未缓存，尝试加载目录: {dir_path}")
-                await self._load_directory_fsids(dir_path)
-                fsid = await self.cache_service.get_fsid(yun_path, scope=self.scope)
+        fsid = await self.cache_service.get_fsid(yun_path, scope=self.scope)
+        if fsid is not None:
             return fsid
-        except YunNotFoundError:
+        if self._dir_recently_attempted(dir_path):
             return None
+
+        logger.warning(f"文件fsid未缓存，尝试加载目录: {dir_path}")
+        try:
+            await self._load_directory_fsids(dir_path)
+        except YunNotFoundError:
+            self._mark_dir_attempted(dir_path)
+            return None
+        self._mark_dir_attempted(dir_path)
+        return await self.cache_service.get_fsid(yun_path, scope=self.scope)
+
+    # ---- 目录「已试过」记账（内存，上限 + 窗口）----
+
+    def _dir_recently_attempted(self, dir_path: str) -> bool:
+        attempted_at = self._dir_attempts.get(dir_path)
+        if attempted_at is None:
+            return False
+        if time.monotonic() - attempted_at < self.dir_attempt_window:
+            self._dir_attempts.move_to_end(dir_path)
+            return True
+        del self._dir_attempts[dir_path]
+        return False
+
+    def _mark_dir_attempted(self, dir_path: str) -> None:
+        self._dir_attempts[dir_path] = time.monotonic()
+        self._dir_attempts.move_to_end(dir_path)
+        while len(self._dir_attempts) > MAX_TRACKED_DIRS:
+            self._dir_attempts.popitem(last=False)
 
     async def _stream_and_cache_chunk(self, yun_path: str, fsid: int) -> BytesBody:
         """流式下载分片文件并产出字节块。

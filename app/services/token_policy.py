@@ -24,10 +24,15 @@ def scope_for(token: str) -> str:
 
 @dataclass(frozen=True)
 class TokenChoice:
-    """一次请求实际使用哪个凭证、落在哪个缓存作用域。"""
+    """一次请求实际使用哪个凭证、落在哪个缓存作用域。
+
+    `pinned` 表示调用方**点名**了某个凭证（包括点名默认账号）—— 那就不该
+    再替他探测其它账号。它不能从 scope 推出来：点名默认账号时 scope 是空的。
+    """
 
     token: Optional[str] = None   # 覆盖 token；None 表示沿用服务端的默认 token
     scope: str = DEFAULT_SCOPE
+    pinned: bool = False
 
     @property
     def is_override(self) -> bool:
@@ -55,6 +60,9 @@ class TokenPolicy:
 
     `allow_any=True` 时白名单不再生效：任何非空 token 都接受。这等于把服务变成
     任意网盘账号的代理，只适用于不对公网开放、且调用方可信的实例。
+
+    `trusted` 是服务端自己配置的凭证（token 池）：它们不需要再出现在白名单里，
+    因为探测胜出后会被注入到分片 URL 上，播放器随后就是带着它们回来的。
     """
 
     def __init__(
@@ -62,18 +70,22 @@ class TokenPolicy:
         default_token: Optional[str] = None,
         allowed: FrozenSet[str] = frozenset(),
         allow_any: bool = False,
+        trusted: FrozenSet[str] = frozenset(),
     ):
         self.default_token = default_token
-        self.allowed = frozenset(t for t in allowed if t)
+        self.allowed = frozenset(t for t in (set(allowed) | set(trusted)) if t)
         self.allow_any = allow_any
 
     def resolve(self, requested: Optional[str]) -> TokenChoice:
         """把请求参数解析成 TokenChoice。不在白名单时抛 TokenRejected。"""
         token = (requested or "").strip()
-        if not token or token == self.default_token:
+        if not token:
             return DEFAULT_CHOICE
+        if token == self.default_token:
+            # 点名了默认账号：不去探测别人的盘
+            return TokenChoice(token=None, scope=DEFAULT_SCOPE, pinned=True)
         if self.allow_any or token in self.allowed:
-            return TokenChoice(token=token, scope=scope_for(token))
+            return TokenChoice(token=token, scope=scope_for(token), pinned=True)
         # 不回显 token 本身：它可能是用户误贴的别人的凭证
         raise TokenRejected("access_token 不在允许列表内")
 

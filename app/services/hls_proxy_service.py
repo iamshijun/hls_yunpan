@@ -10,6 +10,7 @@ from .baiduyun_service import BaiduYunService, YunAuthError
 from .cache_service import CacheService
 from .segment_source import SegmentSource, LocalSource, YunSource, BytesBody
 from .token_policy import DEFAULT_CHOICE, TokenChoice, TokenPolicy, resolve_for_request
+from .token_pool import TokenPool, align_default_token, probe, ProbeFailed
 from ..utils.m3u8_parser import rewrite_m3u8
 from ..utils.paths import is_local_mode
 
@@ -22,7 +23,14 @@ MAX_OVERRIDE_SOURCES = 32
 
 
 class HLSProxyError(Exception):
-    """HLS 代理内部错误，由 FastAPI 异常处理器转换为 HTTP 响应。"""
+    """HLS 代理内部错误，由 FastAPI 异常处理器转换为 HTTP 响应。
+
+    status_code 默认 500；「所有账号都探测失败」这类上游故障用 502。
+    """
+
+    def __init__(self, message: str, status_code: int = 500):
+        self.status_code = status_code
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,9 @@ class HLSProxyService:
 
     凭证有两个来源：配置里的默认 token（所有请求共用），以及播放链接上带来的
     覆盖 token（每个 token 一个独立的内容源，缓存按 token 作用域隔离）。
+
+    配置了多个 token 时，**没有显式 token 的播放列表请求**会按池顺序探测，
+    第一个取到内容的账号胜出（见 handle_m3u8_request）。
     """
 
     def __init__(
@@ -56,12 +67,17 @@ class HLSProxyService:
         cache_segments: bool = False,
         local_path: str = "./local_hls",
         token_policy: Optional[TokenPolicy] = None,
+        token_pool: Optional[TokenPool] = None,
     ):
         self.yun_service = yun_service
         self.cache_service = cache_service
         self.yun_path_prefix = yun_path_prefix
         self.cache_segments = cache_segments
         self.token_policy = token_policy or TokenPolicy()
+        self.token_pool = token_pool or TokenPool()
+        # 池里第一个 token 就是默认账号：把传入的服务对齐过去，
+        # 免得「默认账号到底是哪个」靠调用方默默遵守约定。
+        self.yun_service = align_default_token(yun_service, self.token_pool)
         self.local_mode = is_local_mode(local_path)
         # 覆盖 token 的内容源按作用域缓存：YunSource 持有目录锁，
         # 每请求新建会让同目录的并发 list 失去去重。用 LRU 限制条目数
@@ -73,7 +89,7 @@ class HLSProxyService:
             logger.info(f"本地模式已启用，仅使用本地目录: {local_path}")
         else:
             self.source = YunSource(
-                yun_service=yun_service,
+                yun_service=self.yun_service,
                 cache_service=cache_service,
                 yun_path_prefix=yun_path_prefix,
                 cache_segments=cache_segments,
@@ -109,20 +125,72 @@ class HLSProxyService:
     async def handle_m3u8_request(
         self, request_path: str, choice: Optional[TokenChoice] = None
     ) -> Response:
-        """处理m3u8播放列表请求"""
+        """处理m3u8播放列表请求
+
+        没有显式 token 且池里不止一个账号时，按池顺序探测，第一个取到内容的胜出 ——
+        胜出账号决定分片用哪个凭证（默认账号不注入 token，其它账号注入给它）。
+        """
         logger.info(f"处理m3u8请求: {request_path}")
         choice = choice or DEFAULT_CHOICE
-        return await self._serve(
-            request_path,
-            ServeOptions(
-                media_type="application/vnd.apple.mpegurl",
-                # 带 token 的 playlist 不得被中间层缓存
-                cache_header="private, no-store" if choice.is_override else "public, max-age=3600",
-                rewrite=True,
-                access_token=choice.token if choice.is_override else None,
-            ),
-            choice,
+        if self._should_probe(choice):
+            return await self._serve_probed_guarded(request_path)
+        return await self._serve(request_path, self._m3u8_options(choice), choice)
+
+    def _m3u8_options(self, choice: TokenChoice) -> ServeOptions:
+        return ServeOptions(
+            media_type="application/vnd.apple.mpegurl",
+            # 带 token 的 playlist 不得被中间层缓存
+            cache_header="private, no-store" if choice.is_override else "public, max-age=3600",
+            rewrite=True,
+            access_token=choice.token if choice.is_override else None,
         )
+
+    def _should_probe(self, choice: TokenChoice) -> bool:
+        """只有「没点名 token + 池里不止一个账号 + 非本地模式」才探测。"""
+        return (
+            not self.local_mode
+            and not choice.pinned
+            and len(self.token_pool) > 1
+        )
+
+    async def _serve_probed(self, request_path: str) -> Response:
+        """按池顺序探测，命中即用该账号的响应选项构建响应。
+
+        失败分类在 `token_pool.probe()` 里（凭证失效 / 没有该文件 / 上游出错），
+        这里只决定「命中就没」与「没命中时报 404 还是 502」。
+        """
+        if not self.token_pool.choices():
+            # 所有账号都在冷却期：退回默认账号的单账号路径，不凭空 404
+            return await self._serve(
+                request_path, self._m3u8_options(DEFAULT_CHOICE), DEFAULT_CHOICE
+            )
+
+        outcome = await probe(
+            self.token_pool,
+            lambda choice: self._source_for(choice).resolve(request_path),
+        )
+        if outcome.found:
+            logger.info(
+                f"token 池命中第 {self.token_pool.index_of(outcome.choice)} 个账号: {request_path}"
+            )
+            return await self._build_response(
+                outcome.result, self._m3u8_options(outcome.choice)
+            )
+
+        return self._not_found(request_path)
+
+    async def _serve_probed_guarded(self, request_path: str) -> Response:
+        """把 ProbeFailed 翻成 502，并把内部细节留在日志里。"""
+        try:
+            return await self._serve_probed(request_path)
+        except ProbeFailed as e:
+            logger.error(f"探测期间有账号出错 [{request_path}]: {e.cause}")
+            # 异常文本可能含带 token 的 URL —— 只进日志（已脱敏），不进响应体
+            raise HLSProxyError("所有账号都未能提供该文件，且期间有账号探测出错", status_code=502) from e
+
+    def _not_found(self, request_path: str) -> Response:
+        logger.error(f"未找到文件: {request_path}")
+        return Response(status_code=404, content=f"File not found: {request_path}")
 
     async def handle_chunk_request(
         self, request_path: str, choice: Optional[TokenChoice] = None
@@ -148,11 +216,7 @@ class HLSProxyService:
             if body is not None:
                 return await self._build_response(body, options)
 
-            logger.error(f"未找到文件: {request_path}")
-            return Response(
-                status_code=404,
-                content=f"File not found: {request_path}"
-            )
+            return self._not_found(request_path)
 
         except YunAuthError as e:
             # 谁的凭证失效，决定这是用户问题还是运维问题
@@ -161,7 +225,8 @@ class HLSProxyService:
 
         except Exception as e:
             logger.error(f"处理HLS请求失败 [{request_path}]: {e}", exc_info=True)
-            raise HLSProxyError(f"Error: {str(e)}") from e
+            # 异常文本可能含带 token 的 URL —— 只进日志（已脱敏），不进响应体
+            raise HLSProxyError("处理 HLS 请求失败") from e
 
     async def _build_response(
         self, body: BytesBody, options: ServeOptions
