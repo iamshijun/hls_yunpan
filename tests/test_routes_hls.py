@@ -3,11 +3,12 @@ import os
 import tempfile
 import unittest
 
-from app.services.baiduyun_service import YunAuthError
+from app.services.baiduyun_service import YunAPIError, YunAuthError
 from app.services.cache_service import CacheService
 from app.services.fsid_store import MemoryFsidStore
 from app.services.hls_proxy_service import HLSProxyError, HLSProxyService
 from app.services.token_policy import DEFAULT_CHOICE, TokenPolicy, scope_for
+from app.services.token_pool import TokenPool
 from tests.helpers import FakeYunService, make_client
 
 PLAYLIST = (
@@ -148,6 +149,194 @@ class OpenModeRouteTest(unittest.TestCase):
     def test_default_token_requests_do_not_grow_the_override_cache(self):
         self.client.get("/hls/m1/segment_0001.ts")
         self.assertEqual(len(self.service._override_sources), 0)
+
+
+class TokenPoolProbeTest(unittest.TestCase):
+    """多账号池：playlist 按顺序探测，第一个命中的账号决定分片凭证。"""
+
+    TOK_A = "pool-token-a"  # 默认（首位）
+    TOK_B = "pool-token-b"
+    TOK_C = "pool-token-c"
+    PLAYLIST_PATH = "/apps/x/m1/playlist.m3u8"
+    SEGMENT_PATH = "/apps/x/m1/segment_0001.ts"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _build(self, yun, tokens=None, *, local_path=None):
+        self.yun = yun
+        self.pool = TokenPool(tokens or (self.TOK_A, self.TOK_B))
+        self.service = HLSProxyService(
+            yun_service=yun,
+            cache_service=CacheService(
+                fsid_store=MemoryFsidStore(), cache_dir=self._tmp.name, enabled=False
+            ),
+            yun_path_prefix="/apps/x",
+            local_path=local_path or os.path.join(self._tmp.name, "no-such-dir"),
+            token_policy=TokenPolicy(
+                default_token=self.pool.default_token,
+                allowed=frozenset({self.TOK_C}),
+                trusted=frozenset(self.pool.tokens),
+            ),
+            token_pool=self.pool,
+        )
+        self.client = make_client(hls_proxy_service=self.service)
+        return self.client
+
+    def _yun_with_file_on(self, token, path=PLAYLIST_PATH, payload=None):
+        payload = payload if payload is not None else PLAYLIST.encode()
+        return FakeYunService(
+            files_by_token={token: [{"path": path, "fs_id": 7}]},
+            contents_by_token={token: {path: payload}},
+        )
+
+    def _tokens_probed(self):
+        return [token for _m, token in self.yun.token_log]
+
+    # ---- 命中与注入 ----
+
+    def test_hit_on_second_account_injects_its_token(self):
+        client = self._build(self._yun_with_file_on(self.TOK_B))
+        response = client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(f"access_token={self.TOK_B}", response.text)
+        self.assertEqual(response.headers["cache-control"], "private, no-store")
+        # 先探测 A，再命中 B
+        self.assertEqual(self._tokens_probed()[:2], [self.TOK_A, self.TOK_B])
+
+    def test_segments_of_the_winning_account_are_served(self):
+        yun = FakeYunService(
+            files_by_token={self.TOK_B: [
+                {"path": self.PLAYLIST_PATH, "fs_id": 7},
+                {"path": self.SEGMENT_PATH, "fs_id": 8},
+            ]},
+            contents_by_token={self.TOK_B: {
+                self.PLAYLIST_PATH: PLAYLIST.encode(),
+                self.SEGMENT_PATH: SEGMENT,
+            }},
+        )
+        client = self._build(yun)
+        playlist = client.get("/hls/m1/playlist.m3u8")
+        uris = [
+            line.strip() for line in playlist.text.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertTrue(uris)
+        for uri in uris:
+            chunk = client.get(f"/hls/m1/{uri}")
+            self.assertEqual(chunk.status_code, 200, uri)
+            self.assertEqual(chunk.content, SEGMENT)
+
+    def test_hit_on_default_account_does_not_inject(self):
+        client = self._build(self._yun_with_file_on(self.TOK_A))
+        response = client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("access_token", response.text)
+        self.assertEqual(response.headers["cache-control"], "public, max-age=3600")
+
+    # ---- 探测成本 ----
+
+    def test_repeated_request_does_not_relist_directories(self):
+        client = self._build(self._yun_with_file_on(self.TOK_B))
+        client.get("/hls/m1/playlist.m3u8")
+        lists_after_first = len(self.yun.list_calls)
+        self.assertGreater(lists_after_first, 0)
+        client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(len(self.yun.list_calls), lists_after_first)
+
+    # ---- 显式 token ----
+
+    def test_explicit_token_does_not_probe_the_pool(self):
+        client = self._build(self._yun_with_file_on(self.TOK_B))
+        response = client.get(f"/hls/m1/playlist.m3u8?access_token={self.TOK_C}")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(set(self._tokens_probed()), {self.TOK_C})
+
+    def test_explicit_default_token_does_not_probe_either(self):
+        """点名默认账号也算「指定了 token」—— 不能从别的盘拿文件给他。"""
+        client = self._build(self._yun_with_file_on(self.TOK_B))
+        response = client.get(f"/hls/m1/playlist.m3u8?access_token={self.TOK_A}")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(set(self._tokens_probed()), {self.TOK_A})
+
+    def test_error_body_never_carries_a_pool_token(self):
+        class LeakyError(RuntimeError):
+            def __str__(self):
+                return "boom https://pan.baidu.com/rest?access_token=POOL-SECRET-B"
+
+        yun = FakeYunService(list_error_by_token={self.TOK_B: LeakyError()})
+        client = self._build(yun)
+        response = client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn("POOL-SECRET-B", response.text)
+
+    # ---- 失败分类 ----
+
+    def test_auth_failure_is_skipped_and_cooled(self):
+        yun = FakeYunService(
+            files_by_token={self.TOK_B: [{"path": self.PLAYLIST_PATH, "fs_id": 7}]},
+            contents_by_token={self.TOK_B: {self.PLAYLIST_PATH: PLAYLIST.encode()}},
+            list_error_by_token={self.TOK_A: YunAuthError(-6, "身份验证失败")},
+        )
+        client = self._build(yun)
+        self.assertEqual(client.get("/hls/m1/playlist.m3u8").status_code, 200)
+        self.assertIn(self.TOK_B, self._tokens_probed())
+        # 冷却后不再碰 A
+        before = self._tokens_probed().count(self.TOK_A)
+        client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(self._tokens_probed().count(self.TOK_A), before)
+
+    def test_not_found_everywhere_is_404(self):
+        client = self._build(FakeYunService())
+        response = client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(set(self._tokens_probed()), {self.TOK_A, self.TOK_B})
+
+    def test_upstream_error_on_any_account_is_502(self):
+        yun = FakeYunService(
+            list_error_by_token={self.TOK_B: YunAPIError(-7, "限流")}
+        )
+        client = self._build(yun)
+        response = client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(response.status_code, 502)
+
+    def test_everything_cooling_falls_back_to_the_default_account(self):
+        """全部在冷却期时不凭空报 404：退回默认账号单账号路径（至多 1 次探测）。"""
+        yun = FakeYunService(
+            list_error_by_token={
+                self.TOK_A: YunAuthError(-6, "身份验证失败"),
+                self.TOK_B: YunAuthError(-6, "身份验证失败"),
+            }
+        )
+        client = self._build(yun)
+        self.assertEqual(client.get("/hls/m1/playlist.m3u8").status_code, 404)
+        probed_before = len(self.yun.token_log)
+        second = client.get("/hls/m1/playlist.m3u8")
+        # 冷却期：只碰默认账号一次，不是 0 次也不是 N 次
+        self.assertEqual(len(self.yun.token_log) - probed_before, 1)
+        self.assertEqual(self._tokens_probed()[-1], self.TOK_A)
+        self.assertGreaterEqual(second.status_code, 500)
+
+    # ---- 不探测的场景 ----
+
+    def test_single_token_pool_does_not_probe(self):
+        client = self._build(self._yun_with_file_on(self.TOK_A), tokens=(self.TOK_A,))
+        response = client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(self._tokens_probed()), {self.TOK_A})
+
+    def test_local_mode_does_not_probe(self):
+        root = os.path.join(self._tmp.name, "local")
+        os.makedirs(os.path.join(root, "m1"))
+        with open(os.path.join(root, "m1", "playlist.m3u8"), "w") as fh:
+            fh.write(PLAYLIST)
+        client = self._build(FakeYunService(), local_path=root)
+        response = client.get("/hls/m1/playlist.m3u8")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.yun.token_log, [])
 
 
 class OverrideTokenRouteTest(unittest.TestCase):

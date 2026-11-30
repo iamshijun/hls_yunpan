@@ -4,9 +4,12 @@ Issues and specs for this repo live as markdown files in `.scratch/`.
 
 ## Scope
 
-This repo has its own `.scratch/`. It is **not** the one at the workspace root
-(`movies_service/.scratch/`, which belongs to the cross-service efforts) — an hls_yunpan
-ticket belongs here, under `hls_yunpan/.scratch/`, even when the feature spans services.
+This repo has its own `.scratch/` and that is the only one. There is **no** `.scratch/` at the
+workspace root (`movies_service/` is not a git repo, so anything kept there would never be
+versioned) — an hls_yunpan ticket belongs here, under `hls_yunpan/.scratch/`, even when the
+feature spans services. Tickets owned by another service live in that service's repo; the
+play-page half of the access-token feature, for example, is at
+`movie_web/.scratch/play-page-access-token/`.
 
 `.scratch/` is tracked by git in this repo (no ignore entry), so specs and tickets are
 committed alongside the code they describe.

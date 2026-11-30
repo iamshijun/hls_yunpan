@@ -177,5 +177,86 @@ class YunSourceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await cache.get(YUN_PATH))
 
 
+class DirAttemptMarkerTest(unittest.IsolatedAsyncioTestCase):
+    """D5：同一作用域、同一个目录在窗口内只列一次（无论列出来有没有东西）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.yun = FakeYunService(
+            files=[{"path": YUN_PATH, "fs_id": 222}],
+            contents={YUN_PATH: b"abcdefgh"},
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _source(self, **kwargs):
+        cache = CacheService(
+            fsid_store=MemoryFsidStore(), cache_dir=self._tmp.name, ttl=3600, enabled=False
+        )
+        return YunSource(
+            yun_service=self.yun,
+            cache_service=cache,
+            yun_path_prefix=PREFIX,
+            **kwargs,
+        )
+
+    async def test_repeated_miss_lists_only_once(self):
+        source = self._source()
+        await source.resolve("/hls/m1/segment_0001.ts")
+        self.assertEqual(len(self.yun.list_calls), 1)
+        await source.resolve("/hls/m1/segment_0001.ts")
+        self.assertEqual(len(self.yun.list_calls), 1)
+
+    async def test_missing_file_after_loaded_dir_lists_only_once(self):
+        source = self._source()
+        self.assertIsNone(await source.resolve("/hls/m1/nope.ts"))
+        self.assertIsNone(await source.resolve("/hls/m1/nope.ts"))
+        self.assertEqual(len(self.yun.list_calls), 1)
+
+    async def test_missing_directory_is_marked_too(self):
+        self.yun.list_error = YunNotFoundError(-12, "目录不存在")
+        source = self._source()
+        self.assertIsNone(await source.resolve("/hls/missing/segment_0001.ts"))
+        self.assertIsNone(await source.resolve("/hls/missing/segment_0001.ts"))
+        self.assertEqual(len(self.yun.list_calls), 1)
+
+    async def test_transient_error_is_not_marked(self):
+        self.yun.list_error = YunAPIError(-7, "限流")
+        source = self._source()
+        with self.assertRaises(YunAPIError):
+            await source.resolve("/hls/m1/segment_0001.ts")
+        with self.assertRaises(YunAPIError):
+            await source.resolve("/hls/m1/segment_0001.ts")
+        self.assertEqual(len(self.yun.list_calls), 2)
+
+    async def test_expired_window_lists_again(self):
+        source = self._source(dir_attempt_window=0)
+        self.assertIsNone(await source.resolve("/hls/m1/nope.ts"))
+        self.assertIsNone(await source.resolve("/hls/m1/nope.ts"))
+        self.assertEqual(len(self.yun.list_calls), 2)
+
+    async def test_different_directories_are_independent(self):
+        source = self._source()
+        self.assertIsNone(await source.resolve("/hls/m1/nope.ts"))
+        self.assertIsNone(await source.resolve("/hls/m2/nope.ts"))
+        self.assertEqual(sorted(self.yun.list_calls), [f"{PREFIX}/m1", f"{PREFIX}/m2"])
+
+    async def test_marker_entries_are_bounded(self):
+        from app.services.segment_source import MAX_TRACKED_DIRS
+
+        source = self._source()
+        for i in range(MAX_TRACKED_DIRS + 5):
+            self.assertIsNone(await source.resolve(f"/hls/d{i}/nope.ts"))
+        self.assertEqual(len(source._dir_attempts), MAX_TRACKED_DIRS)
+
+    async def test_scope_markers_are_per_source(self):
+        first = self._source(scope="s1")
+        second = self._source(scope="s2")
+        self.assertIsNone(await first.resolve("/hls/m1/nope.ts"))
+        self.assertIsNone(await second.resolve("/hls/m1/nope.ts"))
+        self.assertEqual(len(self.yun.list_calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

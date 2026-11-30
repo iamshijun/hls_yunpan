@@ -14,6 +14,7 @@ from app.services.hls_proxy_service import HLSProxyService, HLSProxyError
 from app.services.fsid_store import create_fsid_store
 from app.services.metadata_service import MetadataService
 from app.services.token_policy import PlaybackAuthError, TokenPolicy
+from app.services.token_pool import TokenPool
 from app.routes import admin, catalog, health, hls, metadata
 from app.utils.log_redaction import install as install_log_redaction
 
@@ -32,6 +33,17 @@ def _configure_httpx_log(enabled: bool) -> None:
     level = logging.DEBUG if enabled else logging.WARNING
     for name in _HTTPX_LOGGERS:
         logging.getLogger(name).setLevel(level)
+
+
+def _log_token_pool(pool: TokenPool) -> None:
+    """启动时把 token 池的形状说清楚（只说数量与配置优先级，不打印 token）。"""
+    if not len(pool):
+        logger.warning("未配置任何 access_token（ACCESS_TOKEN / ACCESS_TOKENS 都为空），播放请求会失败")
+        return
+    if settings.access_token and pool.default_token and settings.access_token.strip() != pool.default_token:
+        logger.warning("ACCESS_TOKEN 已被 ACCESS_TOKENS 覆盖，默认 token 取 ACCESS_TOKENS 的第一项")
+    if len(pool) > 1:
+        logger.info(f"token 池已启用：{len(pool)} 个账号，顺序即探测优先级")
 
 
 def create_app(
@@ -63,12 +75,15 @@ def create_app(
     async def lifespan(app: FastAPI):
         """应用生命周期管理"""
         logger.info("正在初始化服务...")
-        yun_svc = BaiduYunService(access_token=settings.access_token)
-        # 覆盖 token 的准入规则（默认 token + 白名单），两个服务共用一份
+        pool = TokenPool(settings.token_pool)
+        _log_token_pool(pool)
+        yun_svc = BaiduYunService(access_token=pool.default_token)
+        # 覆盖 token 的准入规则（默认 token + 白名单 + 池），两个服务共用一份
         token_policy = TokenPolicy(
-            default_token=settings.access_token,
+            default_token=pool.default_token,
             allowed=settings.allowed_token_set,
             allow_any=settings.allow_any_access_token,
+            trusted=frozenset(pool.tokens),
         )
         if settings.allow_any_access_token:
             logger.warning(
@@ -95,12 +110,14 @@ def create_app(
             cache_segments=settings.cache_segments,
             local_path=settings.local_path,
             token_policy=token_policy,
+            token_pool=pool,
         )
         metadata_svc = MetadataService(
             yun_service=yun_svc,
             yun_path_prefix=settings.yun_path_prefix,
             local_path=settings.local_path,
             token_policy=token_policy,
+            token_pool=pool,
         )
         # 共享 httpx 客户端（给目录 API 代理等用），超时走 settings.catalog_timeout
         http_client = httpx.AsyncClient(timeout=settings.catalog_timeout, follow_redirects=True)
@@ -126,7 +143,7 @@ def create_app(
     # HLS 代理内部错误 → 500 JSON（traceback 已在服务内记录）
     @app.exception_handler(HLSProxyError)
     async def hls_proxy_error_handler(request: Request, exc: HLSProxyError):
-        return JSONResponse(status_code=500, content={"detail": str(exc)})
+        return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
     # 凭证失效 → 401（覆盖 token）/ 5xx（默认 token）
     @app.exception_handler(PlaybackAuthError)

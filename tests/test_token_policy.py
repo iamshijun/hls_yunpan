@@ -53,9 +53,12 @@ class TokenPolicyTest(unittest.TestCase):
         self.assertEqual(choice.token, OTHER)
         self.assertTrue(choice.is_override)
 
-    def test_equal_to_default_is_treated_as_absent(self):
+    def test_equal_to_default_pins_the_default_account(self):
+        """点名默认账号：用默认账号、不注入 token，且不去探测别人的盘。"""
         choice = self._policy().resolve(DEFAULT_TOKEN)
-        self.assertEqual(choice, DEFAULT_CHOICE)
+        self.assertEqual(choice.token, None)
+        self.assertEqual(choice.scope, "")
+        self.assertTrue(choice.pinned)
         self.assertFalse(choice.is_override)
 
     def test_allowlisted_token_is_an_override_with_its_scope(self):
@@ -136,8 +139,9 @@ class OpenModeTest(unittest.TestCase):
     def test_empty_still_falls_back_to_default(self):
         self.assertEqual(self._policy().resolve(""), DEFAULT_CHOICE)
 
-    def test_equal_to_default_still_falls_back(self):
-        self.assertEqual(self._policy().resolve(DEFAULT_TOKEN), DEFAULT_CHOICE)
+    def test_equal_to_default_still_pins_the_default_account(self):
+        self.assertEqual(self._policy().resolve(DEFAULT_TOKEN).scope, "")
+        self.assertTrue(self._policy().resolve(DEFAULT_TOKEN).pinned)
 
     def test_whitelist_becomes_irrelevant(self):
         policy = self._policy(allowed=frozenset({OTHER}))
@@ -172,6 +176,32 @@ class ResolveForRequestTest(unittest.TestCase):
     def test_cloud_mode_rejects_unknown_token(self):
         with self.assertRaises(TokenRejected):
             resolve_for_request(self._policy(), False, "unknown")
+
+
+class TrustedTokenTest(unittest.TestCase):
+    """池里的 token 不需要再进白名单 —— 它们会被注入到分片 URL 上再回来。"""
+
+    def _policy(self, trusted=("pool-token",)):
+        return TokenPolicy(
+            default_token=DEFAULT_TOKEN,
+            allowed=frozenset(),
+            trusted=frozenset(trusted),
+        )
+
+    def test_pool_token_is_accepted_without_whitelisting(self):
+        choice = self._policy().resolve("pool-token")
+        self.assertEqual(choice.token, "pool-token")
+        self.assertTrue(choice.is_override)
+
+    def test_trusted_tokens_join_the_allowed_set(self):
+        self.assertIn("pool-token", self._policy().allowed)
+
+    def test_untrusted_unlisted_token_is_still_rejected(self):
+        with self.assertRaises(TokenRejected):
+            self._policy().resolve("someone-elses-token")
+
+    def test_empty_strings_in_trusted_are_ignored(self):
+        self.assertEqual(self._policy(trusted=("",)).allowed, frozenset())
 
 
 class TokenChoiceTest(unittest.TestCase):

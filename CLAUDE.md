@@ -84,7 +84,8 @@ pip install -r requirements.txt
 ### Configuration
 Configuration is handled via `.env` file (see `.env.example` for template). `start.sh` sources `.env` before launching. Key settings:
 - `ACCESS_TOKEN`: BaiduYun access token (required)
-- `ALLOWED_ACCESS_TOKENS`: comma-separated access tokens that playback links may pass as `?access_token=`. Empty = only `ACCESS_TOKEN` is accepted, i.e. the override feature is off by default. A token not in this list gets `401` with zero upstream calls.
+- `ACCESS_TOKENS`: ordered comma-separated token pool. **The first entry is the default token** (empty cache scope, used for requests without a token); the order is the probe order, so the first account that has the file wins. Takes precedence over `ACCESS_TOKEN`. Only playback lists and `/metadata` are probed — chunks carry the injected token instead. Over-probing costs one whole-directory listing per account per new directory, so do not expose this port to the public internet.
+- `ALLOWED_ACCESS_TOKENS`: comma-separated access tokens that playback links may pass as `?access_token=`. Empty = only `ACCESS_TOKEN` is accepted, i.e. the override feature is off by default. A token not in this list gets `401` with zero upstream calls. Tokens from the pool (`ACCESS_TOKENS`) are implicitly allowed — they are injected into segment URLs and come straight back.
 - `ALLOW_ANY_ACCESS_TOKEN`: open mode — accept **any** non-empty token, whitelist ignored. This turns the service into a proxy for any BaiduYun account, so it is only meant for instances not exposed to the public internet (localhost / LAN / behind your own auth). A `WARNING` is logged at startup when it is on. Cache scoping still applies, and the per-token source cache is LRU-bounded (`MAX_OVERRIDE_SOURCES`).
 - `APP_NAME` / `APP_VERSION`: surfaced by `/` (default: `Yunpan HLS Proxy` / `1.0.0`)
 - `DEBUG`: Debug mode (default: True). Also controls whether `/docs` & `/redoc` are exposed.
@@ -167,7 +168,8 @@ hls_yunpan/
 │   │   ├── metadata_service.py   # metadata.txt parser
 │   │   ├── scope.py              # token scope → cache key prefix
 │   │   ├── segment_source.py     # SegmentSource seam (LocalSource / YunSource)
-│   │   └── token_policy.py       # override-token whitelist + scope + auth errors
+│   │   ├── token_policy.py       # override-token whitelist + scope + auth errors
+│   │   └── token_pool.py         # ordered token pool + two-tier cooldown
 │   ├── upload.py                 # Standalone CLI to upload files/dirs to BaiduYun
 │   └── utils/
 │       ├── log_redaction.py      # access_token masking log filter
@@ -229,6 +231,10 @@ Both cloud and local files are accessed through the same proxy URLs:
 2b. **Per-request credentials**: `?access_token=` on `/hls` and `/metadata` selects the Yun credentials for that one request (`app/services/token_policy.py`). Rules: empty → default token; equal to the default token → treated as absent; anything else must be in `ALLOWED_ACCESS_TOKENS` — or, when `ALLOW_ANY_ACCESS_TOKEN=true`, accepted regardless (open mode, public-internet hosts must keep it off) — otherwise `401`. Every cache key carries a 作用域 (scope) prefix (`app/services/scope.py`): the default token's scope is the empty string, so the existing on-disk / Redis layout stays valid, while an override token uses a 12-char sha256 prefix. Local mode ignores the parameter entirely (single rule in `resolve_for_request`, no whitelist check). Playlists served under an override token get `Cache-Control: private, no-store`.
 
 2d. **Streaming and credentials**: a chunk whose fsid is already cached starts streaming before any upstream call that could fail with errno -6, so an expired token can only abort the connection (headers are gone) — cold-cache requests still answer `401` because the directory listing fails first.
+
+2e. **Token pool probing**: with more than one token configured, a playlist request that carries no `?access_token=` walks the pool in configured order (`TokenPool.choices()`) and serves from the first account that resolves the file; an explicit token disables probing. The winning account decides the credential: the default (first) account injects nothing, any other account has its token injected into every URI. Probe failures are classified rather than lumped together — errno -6 cools that account for 10 minutes, errno -9/-12 just skips it, timeouts/other errnos cool it for 60 seconds and also make an all-miss answer `502` instead of `404`.
+
+2f. **Directory attempt marker**: `YunSource` remembers which directories it has already **tried** in its scope (60 s window, 128 entries, in memory). Without it, a `get_fsid` miss cannot be told apart from "never asked", so every probe into a non-owning account re-lists the whole directory — the dominant cost of pooling. A directory that does not exist is marked too (otherwise path fuzzing never converges); transient errors are not marked so they get retried.
 
 2c. **Credential hygiene**: `app/utils/log_redaction.py` installs a `logging.Filter` on `httpx` / `httpcore` / `uvicorn.*` (and the root handlers) that rewrites `access_token=<value>` to `access_token=***` in place, keeping `record.args` intact so uvicorn's access formatter still works; download dlinks are never logged. `BaiduYunService.for_token()` returns a view that shares the single `httpx.AsyncClient` (its `close()` is a no-op).
 
@@ -300,3 +306,4 @@ Five canonical triage roles; label strings equal the role names. See `docs/agent
 Single-context: one `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
 - ADR `0001-per-request-access-token.md`：播放链接的 `?access_token=` 为何是 query 载体、为何必须注入 m3u8、为何白名单默认关闭、缓存作用域为何以空串代表默认 token
+- ADR `0002-token-pool-fallback.md`：多账号为何用一条有序列表、为何只探测 playlist/metadata、负向缓存为何用内存标记、冷却为何分两档
