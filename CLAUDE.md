@@ -59,6 +59,8 @@ Media Player → FastAPI Web Service → HLS Proxy Service → SegmentSource (Lo
 
 9. **Catalog Proxy** (`app/routes/catalog.py`): Forwards browser requests to an external catalog API (used by the library home page). Base URL is server-side only (`settings.catalog_api_base`) — clients cannot override it. If `settings.catalog_api_token` is set, the request carries `Authorization: Bearer <token>`. The shared `httpx.AsyncClient` from `app.state.http_client` is reused across requests, with timeout `settings.catalog_timeout`.
 
+10. **Cloud Movies API** (`app/routes/cloud.py` + `app/services/cloud_service.py`): Read-only listing of direct child directories under `YUN_PATH_PREFIX` for `movie_web/cloud.html` (mounted by `web_gateway` under `/movies/cloud/*`). `GET /cloud/movies?page&size&sort=time|name&order&q` pages through Baidu `list` with `order` / `desc` / `start` / `limit` (default token only); a non-empty `q` uses Baidu `search` (paged + deduped, direct child dirs only, case-insensitive substring), sorted server-side and sliced. `GET /cloud/movies/{fan_code}` returns `{fan_code, playback_url}` built server-side for the play page's orphan fallback. No full-directory cache; invalid `sort` / `order` fall back and are echoed.
+
 ## Running the Application
 
 ### Quick Start
@@ -154,6 +156,7 @@ hls_yunpan/
 │   ├── main.py             # create_app() factory + local uvicorn boot
 │   ├── routes/
 │   │   ├── admin.py        # Admin endpoints
+│   │   ├── cloud.py        # 云盘目录只读接口 (/cloud/movies*, movie_web 云盘页用)
 │   │   ├── catalog.py      # Catalog API proxy (/api/catalog/*)
 │   │   ├── health.py       # Health check endpoint
 │   │   ├── hls.py          # HLS proxy route handlers
@@ -163,6 +166,7 @@ hls_yunpan/
 │   │   ├── baiduyun_service.py   # BaiduYun REST API client (read side: list/search/download/stream)
 │   │   ├── baiduyun_upload.py    # BaiduYunUploader (CLI-only upload with retry)
 │   │   ├── cache_service.py      # File content cache + fsid delegation
+│   │   ├── cloud_service.py      # 云盘目录分页 / 搜索 / 孤儿播放地址
 │   │   ├── fsid_store.py         # FsidStore abstraction (Memory/Disk/Redis)
 │   │   ├── hls_proxy_service.py  # Thin HLS request pipeline
 │   │   ├── metadata_service.py   # metadata.txt parser

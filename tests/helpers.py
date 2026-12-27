@@ -62,6 +62,7 @@ class FakeYunService:
         self.stream_error_by_token = stream_error_by_token
         self.search_error_by_token = search_error_by_token
         self.list_calls = []
+        self.list_page_calls = []
         self.stream_calls = []
         self.download_calls = []
         self.search_calls = []
@@ -87,6 +88,26 @@ class FakeYunService:
             raise error
         return self._pick(self.files_by_token, self.files) or []
 
+    async def get_file_list(self, path="/", start=0, limit=1000, order="name", desc=0):
+        """分页列表替身：按 order/desc 排好后切片（对应百度 list 接口的语义）。"""
+        self.list_page_calls.append((path, start, limit, order, desc))
+        self.token_log.append(("list_page", self.access_token))
+        error = self._pick(self.list_error_by_token, self.list_error)
+        if error is not None:
+            raise error
+        files = list(self._pick(self.files_by_token, self.files) or [])
+        if order == "time":
+            def key(item):
+                for k in ("server_mtime", "local_mtime", "mtime"):
+                    v = item.get(k)
+                    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                        return v
+                return 0
+            files.sort(key=key, reverse=bool(desc))
+        else:
+            files.sort(key=lambda it: it.get("server_filename") or "", reverse=bool(desc))
+        return files[start:start + limit]
+
     async def stream_download(self, file_path, fsid=None):
         self.stream_calls.append((file_path, fsid))
         self.token_log.append(("stream", self.access_token))
@@ -106,6 +127,14 @@ class FakeYunService:
         return contents[file_path]
 
     async def search_file(self, key, dir_path="/"):
+        self.search_calls.append((key, dir_path))
+        self.token_log.append(("search", self.access_token))
+        error = self._pick(self.search_error_by_token, self.search_error)
+        if error is not None:
+            raise error
+        return self._pick(self.files_by_token, self.files) or []
+
+    async def search_files(self, key, dir_path="/", *, recursion=1, page_size=50, max_pages=20):
         self.search_calls.append((key, dir_path))
         self.token_log.append(("search", self.access_token))
         error = self._pick(self.search_error_by_token, self.search_error)

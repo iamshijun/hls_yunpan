@@ -181,6 +181,62 @@ class BaiduYunServiceTest(unittest.IsolatedAsyncioTestCase):
         files = await self._service(handler).search_file("metadata.txt", "/x")
         self.assertEqual(files, [{"path": "/x/metadata.txt"}])
 
+    async def test_get_file_list_forwards_order_and_desc(self):
+        seen = {}
+
+        def handler(request):
+            seen.update(dict(request.url.params))
+            return httpx.Response(200, json={"errno": 0, "list": []})
+
+        await self._service(handler).get_file_list("/apps/x", start=60, limit=60,
+                                                   order="time", desc=1)
+        self.assertEqual(seen["order"], "time")
+        self.assertEqual(seen["desc"], "1")
+        self.assertEqual(seen["start"], "60")
+        self.assertEqual(seen["limit"], "60")
+
+    async def test_get_file_list_defaults_name_asc(self):
+        seen = {}
+
+        def handler(request):
+            seen.update(dict(request.url.params))
+            return httpx.Response(200, json={"errno": 0, "list": []})
+
+        await self._service(handler).get_file_list("/apps/x")
+        self.assertEqual(seen["order"], "name")
+        self.assertEqual(seen["desc"], "0")
+
+    async def test_search_files_pages_and_dedupes(self):
+        pages = []
+
+        def handler(request):
+            page = int(request.url.params["page"])
+            pages.append(page)
+            if page == 1:
+                items = [{"path": f"/x/d{i}"} for i in range(50)]
+            elif page == 2:
+                # 第 2 页含一条重复，且是短页 → 停止
+                items = [{"path": "/x/d0"}, {"path": "/x/d50"}]
+            else:
+                items = []
+            return httpx.Response(200, json={"errno": 0, "list": items})
+
+        files = await self._service(handler).search_files("d", "/x")
+        self.assertEqual(pages, [1, 2])
+        self.assertEqual(len(files), 51)
+
+    async def test_search_files_stops_when_page_ignored(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.params["page"])
+            return httpx.Response(200, json={"errno": 0,
+                                             "list": [{"path": "/x/same"}] * 50})
+
+        files = await self._service(handler).search_files("d", "/x")
+        self.assertEqual(calls, ["1", "2"])
+        self.assertEqual(len(files), 1)
+
     async def test_download_url_requires_fsid(self):
         svc = self._service(lambda request: httpx.Response(200, json={"errno": 0}))
         with self.assertRaises(ValueError):

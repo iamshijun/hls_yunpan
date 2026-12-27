@@ -10,12 +10,13 @@ from fastapi.responses import JSONResponse
 from config.settings import settings
 from app.services.baiduyun_service import BaiduYunService
 from app.services.cache_service import CacheService
+from app.services.cloud_service import CloudMovieService
 from app.services.hls_proxy_service import HLSProxyService, HLSProxyError
 from app.services.fsid_store import create_fsid_store
 from app.services.metadata_service import MetadataService
 from app.services.token_policy import PlaybackAuthError, TokenPolicy
 from app.services.token_pool import TokenPool
-from app.routes import admin, catalog, health, hls, metadata
+from app.routes import admin, catalog, cloud, health, hls, metadata
 from app.utils.log_redaction import install as install_log_redaction
 
 logger = logging.getLogger(__name__)
@@ -119,11 +120,16 @@ def create_app(
             token_policy=token_policy,
             token_pool=pool,
         )
+        cloud_svc = CloudMovieService(
+            yun_service=yun_svc,
+            yun_path_prefix=settings.yun_path_prefix,
+        )
         # 共享 httpx 客户端（给目录 API 代理等用），超时走 settings.catalog_timeout
         http_client = httpx.AsyncClient(timeout=settings.catalog_timeout, follow_redirects=True)
         # 将服务注入 app.state，路由通过 Depends(get_*_service) 获取
         app.state.hls_proxy_service = hls_svc
         app.state.metadata_service = metadata_svc
+        app.state.cloud_service = cloud_svc
         app.state.http_client = http_client
         logger.info("服务初始化完成")
         yield
@@ -162,6 +168,7 @@ def create_app(
     # 路由
     app.include_router(admin.router)
     app.include_router(catalog.router)
+    app.include_router(cloud.router)
     app.include_router(health.router)
     app.include_router(hls.router)
     app.include_router(metadata.router)

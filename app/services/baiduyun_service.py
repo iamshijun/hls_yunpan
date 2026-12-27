@@ -116,7 +116,8 @@ class BaiduYunService:
         logger.info(f"目录 [{path}] 共有 {len(all_files)} 个文件")
         return all_files
 
-    async def get_file_list(self, path: str = "/", start: int = 0, limit: int = 1000) -> List[Dict]:
+    async def get_file_list(self, path: str = "/", start: int = 0, limit: int = 1000,
+                            order: str = "name", desc: int = 0) -> List[Dict]:
         """
         获取指定路径下的文件列表
 
@@ -124,6 +125,8 @@ class BaiduYunService:
             path: 网盘路径，默认为根目录
             start: 起始位置
             limit: 返回数量限制，最大1000
+            order: 排序字段（name / time / size）
+            desc: 1 降序，0 升序
 
         Returns:
             文件列表
@@ -134,7 +137,8 @@ class BaiduYunService:
             params = {
                 "method": "list",
                 "dir": path,
-                "order": "name",
+                "order": order,
+                "desc": 1 if desc else 0,
                 "start": start,
                 "limit": limit,
                 "access_token": self.access_token,
@@ -172,6 +176,47 @@ class BaiduYunService:
         except Exception as e:
             logger.error(f"搜索文件失败 [{dir_path} / {key}]: {e}")
             raise
+
+    async def search_files(self, key: str, dir_path: str = "/", *,
+                           recursion: int = 1, page_size: int = 50,
+                           max_pages: int = 20) -> List[Dict]:
+        """翻页搜索并去重（与 search_file 同一 search API，多页拼成一份）。
+
+        用于云盘搜索：百度 search 接口一次最多给一页，这里按 page 递增直到短页、
+        空页或连续一页没有新条目（接口忽略 page 时不会死循环）。
+        """
+        url = "https://pan.baidu.com/rest/2.0/xpan/file"
+        items: List[Dict] = []
+        seen = set()
+        for page in range(1, max_pages + 1):
+            params = {
+                "method": "search",
+                "access_token": self.access_token,
+                "key": key,
+                "dir": dir_path,
+                "recursion": recursion,
+                "page": page,
+                "size": page_size,
+            }
+            try:
+                data = await self._get_json(url, params)
+            except Exception as e:
+                logger.error(f"搜索文件失败 [{dir_path} / {key} / p{page}]: {e}")
+                raise
+            page_items = data.get("list", []) or []
+            if not page_items:
+                break
+            new_count = 0
+            for item in page_items:
+                ident = item.get("path") or item.get("fs_id") or id(item)
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                items.append(item)
+                new_count += 1
+            if len(page_items) < page_size or new_count == 0:
+                break
+        return items
 
     async def download_file(self, file_path: str, fsid: Optional[int] = None) -> bytes:
         """
