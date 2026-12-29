@@ -21,10 +21,10 @@ def dir_item(name, mtime=None, parent=PREFIX, isdir=1):
     return item
 
 
-def make_service(files=None, **fake_kwargs):
+def make_service(files=None, tokens=None, **fake_kwargs):
     fake_kwargs.setdefault("access_token", "tok")
     yun = FakeYunService(files=files or [], **fake_kwargs)
-    service = CloudMovieService(yun_service=yun, yun_path_prefix=PREFIX)
+    service = CloudMovieService(yun_service=yun, yun_path_prefix=PREFIX, tokens=tokens)
     return service, yun
 
 
@@ -175,6 +175,127 @@ class CloudDetailTest(unittest.TestCase):
                 validate_fan_code(code)
         # 空番号路径不会返回单个影片的播放地址
         self.assertIn(self.client.get("/cloud/movies/").status_code, (200, 307, 404))
+
+
+class CloudTokenSelectionTest(unittest.TestCase):
+    """多 token：列表 / 搜索按 ?token= 序号选账号，默认第一个。"""
+
+    def make_multi(self):
+        files_by_token = {
+            "tok-1": [dir_item("ONE-001", 100)],
+            "tok-2": [dir_item("TWO-001", 200), dir_item("TWO-002", 300)],
+            "tok-3": [dir_item("THREE-001", 400)],
+        }
+        yun = FakeYunService(access_token="tok-1", files_by_token=files_by_token)
+        service = CloudMovieService(yun_service=yun, yun_path_prefix=PREFIX,
+                                    tokens=["tok-1", "tok-2", "tok-3"])
+        return service, yun
+
+    def test_token_catalog_exposes_only_position_labels(self):
+        service, _ = self.make_multi()
+        client = make_client(cloud_service=service)
+        resp = client.get("/cloud/tokens")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {
+            "default_index": 1,
+            "tokens": [
+                {"index": 1, "label": "token#1"},
+                {"index": 2, "label": "token#2"},
+                {"index": 3, "label": "token#3"},
+            ],
+        })
+        self.assertNotIn("tok-1", resp.text)
+        self.assertNotIn("tok-2", resp.text)
+
+    def test_token_catalog_empty_when_no_tokens(self):
+        service = CloudMovieService(yun_service=FakeYunService(access_token=None),
+                                    yun_path_prefix=PREFIX)
+        client = make_client(cloud_service=service)
+        resp = client.get("/cloud/tokens")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"default_index": 0, "tokens": []})
+
+    def test_token_route_without_service_is_500(self):
+        client = make_client()
+        self.assertEqual(client.get("/cloud/tokens").status_code, 500)
+
+    def test_default_without_param_uses_first_token(self):
+        service, yun = self.make_multi()
+        client = make_client(cloud_service=service)
+        body = client.get("/cloud/movies").json()
+        self.assertEqual([d["fan_code"] for d in body["data"]], ["ONE-001"])
+        self.assertEqual(yun.token_log, [("list_page", "tok-1")])
+
+    def test_explicit_index_uses_that_token(self):
+        service, yun = self.make_multi()
+        client = make_client(cloud_service=service)
+        body = client.get("/cloud/movies", params={"token": "2", "sort": "time"}).json()
+        self.assertEqual([d["fan_code"] for d in body["data"]], ["TWO-002", "TWO-001"])
+        self.assertEqual(yun.token_log, [("list_page", "tok-2")])
+        # 第一个账号的目录不会出现在第二个账号的列表里
+        self.assertEqual(yun.list_page_calls, [(PREFIX, 0, 60, "time", 1)])
+
+    def test_search_follows_selected_token(self):
+        service, yun = self.make_multi()
+        client = make_client(cloud_service=service)
+        body = client.get("/cloud/movies", params={"token": "3", "q": "three"}).json()
+        self.assertEqual([d["fan_code"] for d in body["data"]], ["THREE-001"])
+        self.assertEqual(yun.search_calls, [("three", PREFIX)])
+        self.assertEqual(yun.token_log, [("search", "tok-3")])
+
+    def test_out_of_range_or_non_numeric_index_is_400(self):
+        service, yun = self.make_multi()
+        client = make_client(cloud_service=service)
+        for raw in ("0", "4", "abc", "1.5", "-1"):
+            resp = client.get("/cloud/movies", params={"token": raw})
+            self.assertEqual(resp.status_code, 400, raw)
+            self.assertIn("token 序号不存在", resp.json()["detail"])
+        self.assertEqual(yun.token_log, [])  # 校验失败不打上游
+        self.assertEqual(yun.list_page_calls, [])
+
+    def test_single_token_rejects_second_index(self):
+        service, _ = make_service([dir_item("ONE-001", 100)], tokens=["tok-1"],
+                                  access_token="tok-1")
+        client = make_client(cloud_service=service)
+        resp = client.get("/cloud/movies", params={"token": "2"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(client.get("/cloud/movies", params={"token": "1"}).status_code, 200)
+
+    def test_no_tokens_is_503_even_with_token_param(self):
+        service = CloudMovieService(yun_service=FakeYunService(access_token=None),
+                                    yun_path_prefix=PREFIX)
+        client = make_client(cloud_service=service)
+        resp = client.get("/cloud/movies", params={"token": "2"})
+        self.assertEqual(resp.status_code, 503)
+
+    def test_tokens_are_deduped_but_order_kept(self):
+        yun = FakeYunService(access_token="tok-1")
+        service = CloudMovieService(yun_service=yun, yun_path_prefix=PREFIX,
+                                    tokens=[" tok-1 ", "tok-1", "", "tok-2"])
+        self.assertEqual(service.token_count, 2)
+        self.assertEqual([t["label"] for t in service.token_catalog()["tokens"]],
+                         ["token#1", "token#2"])
+
+    def test_auth_error_names_the_selected_token(self):
+        yun = FakeYunService(
+            access_token="tok-1",
+            files_by_token={"tok-1": [], "tok-2": []},
+            list_error_by_token={"tok-2": YunAuthError(-6, "失效")},
+        )
+        service = CloudMovieService(yun_service=yun, yun_path_prefix=PREFIX,
+                                    tokens=["tok-1", "tok-2"])
+        client = make_client(cloud_service=service)
+        resp = client.get("/cloud/movies", params={"token": "2"})
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "token#2 凭证无效或已过期")
+
+    def test_detail_ignores_token_param(self):
+        service, _ = self.make_multi()
+        client = make_client(cloud_service=service)
+        plain = client.get("/cloud/movies/ABC-123").json()
+        with_param = client.get("/cloud/movies/ABC-123", params={"token": "2"}).json()
+        self.assertEqual(plain, with_param)
+        self.assertEqual(with_param["playback_url"], "/hls/ABC-123/playlist.m3u8")
 
 
 class CloudErrorsTest(unittest.TestCase):

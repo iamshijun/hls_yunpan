@@ -123,6 +123,7 @@ def create_app(
         cloud_svc = CloudMovieService(
             yun_service=yun_svc,
             yun_path_prefix=settings.yun_path_prefix,
+            tokens=pool.tokens,
         )
         # 共享 httpx 客户端（给目录 API 代理等用），超时走 settings.catalog_timeout
         http_client = httpx.AsyncClient(timeout=settings.catalog_timeout, follow_redirects=True)
